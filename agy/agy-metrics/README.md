@@ -6,7 +6,7 @@
 
 - **自動啟停**：透過 `SessionStart` Hook 在啟動 `agy` 時靜默拉起背景後端服務（`http://127.0.0.1:47891`）；當所有 `agy.exe` 行程結束後約 1 秒自動優雅關閉。
 - **Remote Control 內嵌上下文監控（油猴腳本）**：內建 `agy-metrics-overlay.user.js`，直接嵌在 `antigravity.google.com` 對話框模型選擇器右側，以空心圓環呈現上下文比例；點擊展開 2×3 完整統計（模型名稱、帳號、已用上下文、上次請求、上下文上限、快取命中率；其中「帳號」直接唯讀 `agy` 原生 `log/cli-*.log` 對應最新一次請求的帳號，零額外儲存）與單一可滾動輪次明細表（附固定底端加總列與 `X 輪對話`）。
-- **5 小時模型額度扣減追蹤**：對齊 `agy` 的 `ChainedAuth` 順序讀取本機 OAuth 憑證呼叫 `v1internal` 官方配額介面（支援純 Remote Control 與 SSH／桌面雙憑證消歧），依對話模型自動對應 `gemini-5h` 或 `3p-5h`，以事件驅動紀錄 7 位小數精度的每輪額度扣減與本對話累計消耗；切換帳號時自動於記憶體重設配額基準線以避免跨帳號假扣減，遇到 Token 過期（HTTP 401）時自動於背景執行 `agy models` 透過 `refresh_token` 無感換發新 Token 並重試。
+- **雙週期模型額度扣減追蹤 (weekly / 5h)**：優先連線本機 Language Server RPC 服務（降級走官方 Google CloudCode PA `retrieveUserQuotaSummary` 介面，支援 Gemini 與 Claude/GPT 全模型），精確支援 5 小時滾動與每週雙配額窗口（`gemini-5h` / `gemini-weekly` 與 `3p-5h` / `3p-weekly`），以事件驅動記錄每輪對話的雙週期額度扣減（單行格式如 `0.13% / 0.52%`）與底端累計加總；切換帳號時自動於記憶體重設配額基準線以避免跨帳號假扣減，遇到 Token 過期（HTTP 401）時自動於背景執行 `agy models` 透過 `refresh_token` 無感換發新 Token 並重試。
 - **跨裝置區網／手機支援**：油猴腳本自動偵測 `127.0.0.1`，若未連線（例如手機瀏覽器）會自動顯示主機 IP 輸入框並儲存於油猴空間；對話框底部工具列支援橫向滑動，面板高度自動貼合標題欄不遮擋。
 
 ## 安裝與使用

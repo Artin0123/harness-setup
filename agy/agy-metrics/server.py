@@ -1162,20 +1162,6 @@ class QuotaTracker:
             for r in conv_rows
         ]
 
-    def _filter_5h_deltas(self, conv_deltas: list[dict], active_bucket: str | None) -> tuple[list[dict], float | None]:
-        if active_bucket:
-            is_3p = active_bucket.startswith("3p-")
-            deltas_5h = [
-                d for d in conv_deltas
-                if (d.get("window") == "5h" or str(d.get("bucketKey", "")).endswith("-5h"))
-                and (d.get("bucketKey") == active_bucket or (is_3p and str(d.get("bucketKey", "")).startswith("3p-")))
-                and d.get("deltaPct", 0) <= MAX_SINGLE_DELTA_PCT
-            ]
-        else:
-            deltas_5h = [d for d in conv_deltas if (d.get("window") == "5h" or str(d.get("bucketKey", "")).endswith("-5h")) and d.get("deltaPct", 0) <= MAX_SINGLE_DELTA_PCT]
-        total_pct = round(sum(d["deltaPct"] for d in deltas_5h), 4) if deltas_5h else None
-        return deltas_5h, total_pct
-
     def get_state(self, cid: str | None = None, active_model: str = "", active_bucket: str | None = None) -> dict:
         with self._lock:
             meta = {
@@ -1211,17 +1197,14 @@ class QuotaTracker:
         }
 
         conv_deltas = self._query_conv_deltas(cid)
-        is_3p = b_5h.startswith("3p-")
         deltas_5h = [
             d for d in conv_deltas
             if (d.get("window") == "5h" or str(d.get("bucketKey", "")).endswith("-5h"))
-            and (d.get("bucketKey") == b_5h or (is_3p and str(d.get("bucketKey", "")).startswith("3p-")))
             and d.get("deltaPct", 0) <= MAX_SINGLE_DELTA_PCT
         ]
         deltas_weekly = [
             d for d in conv_deltas
             if (d.get("window") == "weekly" or "weekly" in str(d.get("bucketKey", "")))
-            and (d.get("bucketKey") == b_wk or (is_3p and str(d.get("bucketKey", "")).startswith("3p-")))
             and d.get("deltaPct", 0) <= MAX_SINGLE_DELTA_PCT
         ]
 
