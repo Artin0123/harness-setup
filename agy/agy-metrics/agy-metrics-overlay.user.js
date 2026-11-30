@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         agy-metrics Remote Control 內嵌上下文監控
 // @namespace    https://github.com/Artin0123/harness-setup
-// @version      2.1.7
-// @description  在 antigravity.google.com 對話框模型選擇器右側內嵌上下文進度環按鈕，即時顯示對話統計與 5h 額度消耗，支援手機橫向滑動、動態高度貼合標題欄與區網主機 IP 連線（連接本機或區網 agy-metrics；支援跨網域 iframe 與 Google Trusted Types）。
+// @version      2.2.0
+// @description  在 antigravity.google.com 對話框模型選擇器右側內嵌上下文進度環按鈕，即時顯示對話統計與雙週期（5h / 週）額度消耗，支援手機橫向滑動、動態高度貼合標題欄與區網主機 IP 連線（連接本機或區網 agy-metrics；支援跨網域 iframe 與 Google Trusted Types）。
 // @updateURL    https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @downloadURL  https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @match        https://antigravity.google.com/*
@@ -136,6 +136,24 @@
     if (s < 86400) return `${Math.floor(s / 3600)} 時 ${Math.floor((s % 3600) / 60)} 分前`;
     return `${Math.floor(s / 86400)} 天 ${Math.floor((s % 86400) / 3600)} 時前`;
   };
+
+  const fmtResetTime = (isoStr) => {
+    if (!isoStr) return '';
+    try {
+      const d = new Date(isoStr);
+      if (isNaN(d.getTime())) return '';
+      const now = new Date();
+      const isSameDay = d.toDateString() === now.toDateString();
+      const pad = (n) => String(n).padStart(2, '0');
+      const timeStr = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      if (isSameDay) return `${timeStr} 重置`;
+      return `${d.getMonth() + 1}/${d.getDate()} ${timeStr} 重置`;
+    } catch {
+      return '';
+    }
+  };
+
+  const quotaPctClass = (pct) => (pct <= 20 ? 'bad' : pct <= 40 ? 'warn' : 'ok');
 
   // Razor-thin scrollbar style for the model+plugin horizontal scroll container
   if (!document.getElementById(SCROLL_STYLE_ID)) {
@@ -417,8 +435,8 @@
     metrics: null,
     accountEmail: '',
     quota: quota
-      ? { ...quota, convDeltas: [], convTotalDeltaPct: null }
-      : { convDeltas: [], convTotalDeltaPct: null },
+      ? { ...quota, convDeltas: [], convWeeklyDeltas: [], convTotalDeltaPct: null, convWeeklyTotalDeltaPct: null }
+      : { convDeltas: [], convWeeklyDeltas: [], convTotalDeltaPct: null, convWeeklyTotalDeltaPct: null },
   });
 
   const normalizeActiveData = (data) => {
@@ -761,7 +779,9 @@
     const convId = lastData.conversation?.id || '';
     const accountEmail = lastData.accountEmail || '';
     const displayErr = q.error || '';
-    const renderKey = `${convId}|${m?.mtimeMs || 0}|${t?.requests || 0}|${l?.model || ''}|${accountEmail}|${l?.contextTokens ?? ''}|${l?.maxContextTokens ?? ''}|${q.convTotalDeltaPct ?? ''}|${displayErr}`;
+    const activeQ = q.activeQuota;
+    const weeklyQ = q.weeklyQuota;
+    const renderKey = `${convId}|${m?.mtimeMs || 0}|${t?.requests || 0}|${l?.model || ''}|${accountEmail}|${l?.contextTokens ?? ''}|${l?.maxContextTokens ?? ''}|${q.convTotalDeltaPct ?? ''}|${q.convWeeklyTotalDeltaPct ?? ''}|${activeQ?.remainingPct ?? ''}|${weeklyQ?.remainingPct ?? ''}|${displayErr}`;
     if (renderKey === lastRenderKey) return;
     lastRenderKey = renderKey;
     lastHostPromptKey = '';
@@ -785,17 +805,36 @@
       : '—';
     const maxCtxText = l && l.maxContextTokens ? fmtTok(l.maxContextTokens) : '—';
 
+    const r5hHint = fmtResetTime(activeQ?.resetTime);
+    const rWkHint = fmtResetTime(weeklyQ?.resetTime);
+
+    const quota5hNode = activeQ && activeQ.remainingPct != null
+      ? h('span', { className: quotaPctClass(activeQ.remainingPct) }, `${activeQ.remainingPct.toFixed(1)}%${r5hHint ? ` (${r5hHint})` : ''}`)
+      : '—';
+    const quota5hTitle = activeQ && activeQ.remainingPct != null
+      ? `5 小時滾動額度剩餘 ${activeQ.remainingPct.toFixed(2)}%${r5hHint ? `（預計 ${r5hHint}）` : ''}`
+      : '';
+
+    const quotaWkNode = weeklyQ && weeklyQ.remainingPct != null
+      ? h('span', { className: quotaPctClass(weeklyQ.remainingPct) }, `${weeklyQ.remainingPct.toFixed(1)}%${rWkHint ? ` (${rWkHint})` : ''}`)
+      : '—';
+    const quotaWkTitle = weeklyQ && weeklyQ.remainingPct != null
+      ? `週額度剩餘 ${weeklyQ.remainingPct.toFixed(2)}%${rWkHint ? `（預計 ${rWkHint}）` : ''}`
+      : '';
+
     children.push(
       h('div', { className: 'summary-wrap' },
         h('div', { className: 'sub-card' },
           kvRow('模型名稱', modelText, { title: l?.model || '' }),
           kvRow('已用上下文', usedCtxNode),
-          kvRow('上下文上限', maxCtxText)
+          kvRow('上下文上限', maxCtxText),
+          kvRow('快取命中率', `${cachePct.toFixed(1)}%`)
         ),
         h('div', { className: 'sub-card' },
           kvRow('帳號', accountText, { title: accountEmail }),
           kvRow('上次請求', fmtAge(lastMtimeMs), { id: 'agy-last-age' }),
-          kvRow('快取命中率', `${cachePct.toFixed(1)}%`)
+          kvRow('5h 額度剩餘', quota5hNode, { title: quota5hTitle }),
+          kvRow('週額度剩餘', quotaWkNode, { title: quotaWkTitle })
         )
       )
     );
@@ -810,7 +849,7 @@
             h('th', null, 'TPS'),
             h('th', null, '輸入 (已快取)'),
             h('th', null, '輸出'),
-            h('th', null, '額度扣減 (5h)'),
+            h('th', { title: '單輪請求消耗之額度百分比（懸停可查看 5h 與週額度）' }, '額度扣減'),
             h('th', null, '執行時間')
           )
         )
@@ -822,21 +861,43 @@
         makeColgroup(),
         h('tbody', null,
           turns.length
-            ? turns.map((tr) =>
-                h('tr', null,
+            ? turns.map((tr) => {
+                const has5h = tr.quotaDeltaPct != null;
+                const hasWk = tr.quotaWeeklyDeltaPct != null;
+                const deltaTxt = has5h
+                  ? `${tr.quotaDeltaPct.toFixed(3)}%`
+                  : (hasWk ? `${tr.quotaWeeklyDeltaPct.toFixed(3)}% (週)` : '—');
+                const deltaTooltip = [
+                  has5h ? `5h 消耗: ${tr.quotaDeltaPct.toFixed(3)}%` : null,
+                  hasWk ? `週額度消耗: ${tr.quotaWeeklyDeltaPct.toFixed(3)}%` : null,
+                ].filter(Boolean).join(' | ');
+                return h('tr', null,
                   h('td', null, String(tr.requestCount)),
                   h('td', null, fmtSec(tr.durSum)),
                   h('td', null, tr.tps ? tr.tps.toFixed(1) : '—'),
                   h('td', null, `${fmtTok(tr.totalIn)} (${fmtTok(tr.cachedIn)})`),
                   h('td', null, fmtTok(tr.totalOut)),
-                  h('td', { className: tr.quotaDeltaPct != null ? 'warn' : '' }, tr.quotaDeltaPct != null ? `${tr.quotaDeltaPct.toFixed(3)}%` : '—'),
+                  h('td', {
+                    className: (has5h || hasWk) ? 'warn' : '',
+                    title: deltaTooltip || undefined,
+                  }, deltaTxt),
                   h('td', null, tr.time || '—')
-                )
-              )
+                );
+              })
             : [h('tr', null, h('td', { colspan: '7' }, '尚無請求紀錄'))]
         )
       )
     );
+
+    const has5hTotal = convDeltaTotal != null;
+    const hasWkTotal = q.convWeeklyTotalDeltaPct != null;
+    const footDeltaTxt = has5hTotal
+      ? `${convDeltaTotal.toFixed(3)}%`
+      : (hasWkTotal ? `${q.convWeeklyTotalDeltaPct.toFixed(3)}% (週)` : '—');
+    const footDeltaTooltip = [
+      has5hTotal ? `5h 總消耗: ${convDeltaTotal.toFixed(3)}%` : null,
+      hasWkTotal ? `週額度總消耗: ${q.convWeeklyTotalDeltaPct.toFixed(3)}%` : null,
+    ].filter(Boolean).join(' | ');
 
     const tableFoot = h('div', { className: 'table-foot' },
       h('table', null,
@@ -848,7 +909,10 @@
             h('td', null, t && t.tps ? t.tps.toFixed(1) : '—'),
             h('td', null, t ? `${fmtTok(t.totalIn)} (${fmtTok(t.cachedIn)})` : '—'),
             h('td', null, t ? fmtTok(t.totalOut) : '—'),
-            h('td', { className: convDeltaTotal != null ? 'warn' : '' }, convDeltaTotal != null ? `${convDeltaTotal.toFixed(3)}%` : '—'),
+            h('td', {
+              className: (has5hTotal || hasWkTotal) ? 'warn' : '',
+              title: footDeltaTooltip || undefined,
+            }, footDeltaTxt),
             h('td', null, `${turns.length} 輪對話`)
           )
         )

@@ -37,6 +37,12 @@ def _pb_bytes(field_num: int, payload: bytes) -> bytes:
 
 
 class TestServerCore(unittest.TestCase):
+    def setUp(self):
+        # Prevent unit tests from accidentally calling live local Language Server if running
+        self._ls_patcher = mock.patch.object(server.QuotaTracker, "_fetch_buckets_from_ls", return_value=None)
+        self._ls_patcher.start()
+        self.addCleanup(self._ls_patcher.stop)
+
     def test_is_valid_cid(self):
         self.assertTrue(server.is_valid_cid("cf242d80-cc7d-4cfe-897c-9ce8cfc8ccd3"))
         self.assertTrue(server.is_valid_cid("abc_123-XYZ"))
@@ -48,10 +54,13 @@ class TestServerCore(unittest.TestCase):
 
     def test_model_to_bucket(self):
         self.assertEqual(server.model_to_bucket("Gemini 4 Neon (Medium)"), "gemini-5h")
-        self.assertEqual(server.model_to_bucket("Claude Opus 5.5 (High)"), "3p-opus-5h")
-        self.assertEqual(server.model_to_bucket("Claude Sonnet 5.5 (Medium)"), "3p-sonnet-5h")
-        self.assertEqual(server.model_to_bucket("GPT-OSS 120B (Medium)"), "3p-gpt-5h")
+        self.assertEqual(server.model_to_bucket("Claude Opus 5.5 (High)"), "3p-5h")
+        self.assertEqual(server.model_to_bucket("Claude Sonnet 5.5 (Medium)"), "3p-5h")
+        self.assertEqual(server.model_to_bucket("GPT-OSS 120B (Medium)"), "3p-5h")
         self.assertEqual(server.model_to_bucket(""), "gemini-5h")
+        self.assertEqual(server.model_to_bucket("Gemini 4 Neon (Medium)", "weekly"), "gemini-weekly")
+        self.assertEqual(server.model_to_bucket("Claude Sonnet 5.5 (Medium)", "weekly"), "3p-weekly")
+        self.assertEqual(server.model_to_bucket("GPT-OSS 120B (Medium)", "weekly"), "3p-weekly")
 
     def test_parse_gen_row(self):
         usage = (
@@ -367,10 +376,10 @@ class TestServerCore(unittest.TestCase):
 
             # Simulate activity on Claude
             with qt._lock:
-                qt._bucket_acc["3p-sonnet-5h"]["acc_reqs"] = 2
-                qt._bucket_acc["3p-sonnet-5h"]["last_cid"] = "0dc51ed9-efa5-484a-a70f-7111ced00f18"
-                qt._bucket_acc["3p-sonnet-5h"]["last_model"] = "Claude Sonnet 5.5 (Medium)"
-                qt._bucket_acc["3p-sonnet-5h"]["last_req_count"] = 5
+                qt._bucket_acc["3p-5h"]["acc_reqs"] = 2
+                qt._bucket_acc["3p-5h"]["last_cid"] = "0dc51ed9-efa5-484a-a70f-7111ced00f18"
+                qt._bucket_acc["3p-5h"]["last_model"] = "Claude Sonnet 5.5 (Medium)"
+                qt._bucket_acc["3p-5h"]["last_req_count"] = 5
 
             # Second poll: 10s drift. acc_reqs must NOT be wiped!
             qt._last_fetch_ts = 0.0
@@ -379,8 +388,8 @@ class TestServerCore(unittest.TestCase):
                 self.assertTrue(qt.refresh(force=True))
 
             with qt._lock:
-                self.assertEqual(qt._bucket_acc["3p-sonnet-5h"]["acc_reqs"], 2)
-                self.assertEqual(qt._bucket_acc["3p-sonnet-5h"]["resetTime"], "2026-11-30T14:43:18Z")
+                self.assertEqual(qt._bucket_acc["3p-5h"]["acc_reqs"], 2)
+                self.assertEqual(qt._bucket_acc["3p-5h"]["resetTime"], "2026-11-30T14:43:18Z")
 
             # Third poll: quota drops to 0.95. Delta must be recorded!
             qt._last_fetch_ts = 0.0
@@ -388,7 +397,7 @@ class TestServerCore(unittest.TestCase):
                  mock.patch.object(qt, "_post_v1", return_value=models_consumed):
                 self.assertTrue(qt.refresh(force=True))
 
-            st = qt.get_state(cid="0dc51ed9-efa5-484a-a70f-7111ced00f18", active_bucket="3p-sonnet-5h")
+            st = qt.get_state(cid="0dc51ed9-efa5-484a-a70f-7111ced00f18", active_bucket="3p-5h")
             self.assertEqual(len(st["convDeltas"]), 1)
             self.assertAlmostEqual(st["convTotalDeltaPct"], 5.0, places=4)
 
@@ -476,8 +485,8 @@ class TestServerCore(unittest.TestCase):
             # Should prefer the 5-hour rolling reset candidate (gemini-2.5-flash) over weekly tiered
             self.assertEqual(buckets["gemini-5h"]["resetTime"], "2026-11-30T13:30:00Z")
             self.assertAlmostEqual(buckets["gemini-5h"]["remainingFraction"], 0.75, places=6)
-            # Should prefer sonnet high for 3p
-            self.assertAlmostEqual(buckets["3p-5h"]["remainingFraction"], 0.95, places=6)
+            # Should pick deterministic candidate for 3p
+            self.assertAlmostEqual(buckets["3p-5h"]["remainingFraction"], 0.90, places=6)
 
     def test_token_expired_auto_refreshes_transparently(self):
         with tempfile.TemporaryDirectory() as td:
@@ -545,6 +554,104 @@ class TestServerCore(unittest.TestCase):
                 self.assertIsNone(st["error"])
                 self.assertEqual(st["version"], 1)
                 self.assertFalse(qt.has_new_token_while_errored())
+
+    def test_fetch_buckets_from_ls_success(self):
+        # Stop default patch to test _fetch_buckets_from_ls directly
+        self._ls_patcher.stop()
+        with tempfile.TemporaryDirectory() as td:
+            qt = server.QuotaTracker(Path(td) / "quota.db")
+            ls_payload = {
+                "response": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"window": "5h", "remainingFraction": 0.88, "resetTime": "2026-11-30T14:30:51Z"},
+                                {"window": "weekly", "remainingFraction": 0.091, "resetTime": "2026-12-03T07:09:40Z"},
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"window": "5h", "remainingFraction": 0.407, "resetTime": "2026-11-30T14:33:04Z"},
+                                {"window": "weekly", "remainingFraction": 0.703, "resetTime": "2026-12-07T07:11:03Z"},
+                            ]
+                        }
+                    ]
+                }
+            }
+            fake_resp = mock.MagicMock()
+            fake_resp.read.return_value = json.dumps(ls_payload).encode("utf-8")
+            fake_resp.__enter__.return_value = fake_resp
+            fake_resp.__exit__.return_value = None
+
+            with mock.patch.dict("os.environ", {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:49007", "ANTIGRAVITY_CSRF_TOKEN": "test-csrf"}), \
+                 mock.patch("urllib.request.urlopen", return_value=fake_resp):
+                buckets = qt._fetch_buckets_from_ls()
+
+            self.assertIsNotNone(buckets)
+            self.assertIn("gemini-5h", buckets)
+            self.assertIn("gemini-weekly", buckets)
+            self.assertIn("3p-5h", buckets)
+            self.assertIn("3p-weekly", buckets)
+            self.assertAlmostEqual(buckets["gemini-5h"]["remainingFraction"], 0.88, places=3)
+            self.assertAlmostEqual(buckets["gemini-weekly"]["remainingFraction"], 0.091, places=3)
+            self.assertAlmostEqual(buckets["3p-5h"]["remainingFraction"], 0.407, places=3)
+            self.assertAlmostEqual(buckets["3p-weekly"]["remainingFraction"], 0.703, places=3)
+
+    def test_quota_tracker_dual_window_deltas(self):
+        with tempfile.TemporaryDirectory() as td:
+            qt = server.QuotaTracker(Path(td) / "quota.db")
+            cid = "c0000000-0000-0000-0000-000000000001"
+            # Baseline buckets from LS or CloudCode
+            buckets_v1 = {
+                "3p-5h": {"bucketId": "3p-5h", "remainingFraction": 0.50, "resetTime": "2026-11-30T14:30:00Z", "window": "5h"},
+                "3p-weekly": {"bucketId": "3p-weekly", "remainingFraction": 0.80, "resetTime": "2026-12-07T00:00:00Z", "window": "weekly"},
+            }
+            buckets_v2 = {
+                "3p-5h": {"bucketId": "3p-5h", "remainingFraction": 0.45, "resetTime": "2026-11-30T14:30:00Z", "window": "5h"},
+                "3p-weekly": {"bucketId": "3p-weekly", "remainingFraction": 0.78, "resetTime": "2026-12-07T00:00:00Z", "window": "weekly"},
+            }
+
+            with mock.patch.object(server, "read_oauth_token", return_value=("tok-1", "2099-01-01T00:00:00Z", "u@test")), \
+                 mock.patch.object(qt, "_fetch_buckets", return_value=buckets_v1):
+                self.assertTrue(qt.refresh(force=True))
+
+            # Simulate turn 1 on Claude Sonnet
+            with qt._lock:
+                qt._bucket_acc["3p-5h"]["acc_reqs"] = 1
+                qt._bucket_acc["3p-5h"]["last_cid"] = cid
+                qt._bucket_acc["3p-5h"]["last_model"] = "Claude Sonnet 5.5 (Medium)"
+                qt._bucket_acc["3p-5h"]["last_req_count"] = 1
+
+                qt._bucket_acc["3p-weekly"]["acc_reqs"] = 1
+                qt._bucket_acc["3p-weekly"]["last_cid"] = cid
+                qt._bucket_acc["3p-weekly"]["last_model"] = "Claude Sonnet 5.5 (Medium)"
+                qt._bucket_acc["3p-weekly"]["last_req_count"] = 1
+
+            qt._last_fetch_ts = 0.0
+            with mock.patch.object(server, "read_oauth_token", return_value=("tok-1", "2099-01-01T00:00:00Z", "u@test")), \
+                 mock.patch.object(qt, "_fetch_buckets", return_value=buckets_v2):
+                self.assertTrue(qt.refresh(force=True))
+
+            st = qt.get_state(cid=cid, active_model="Claude Sonnet 5.5 (Medium)")
+            self.assertEqual(len(st["convDeltas"]), 1)
+            self.assertEqual(len(st["convWeeklyDeltas"]), 1)
+            self.assertAlmostEqual(st["convTotalDeltaPct"], 5.0, places=4)
+            self.assertAlmostEqual(st["convWeeklyTotalDeltaPct"], 2.0, places=4)
+            self.assertEqual(st["activeQuota"]["remainingPct"], 45.0)
+            self.assertEqual(st["weeklyQuota"]["remainingPct"], 78.0)
+
+            # Test attaching both deltas to turns
+            metrics = {
+                "turns": [
+                    {"turnNo": 1, "startReq": 1, "endReq": 1, "inputTokens": 100, "outputTokens": 50}
+                ]
+            }
+            all_deltas = st["convDeltas"] + st["convWeeklyDeltas"]
+            merged = server.attach_turn_quotas(metrics, all_deltas)
+            self.assertAlmostEqual(merged["turns"][0]["quotaDeltaPct"], 5.0, places=4)
+            self.assertAlmostEqual(merged["turns"][0]["quotaWeeklyDeltaPct"], 2.0, places=4)
 
     def test_http_routes_backend_only(self):
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
