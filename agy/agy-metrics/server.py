@@ -27,8 +27,8 @@ CLOUDCODE_BASE = "https://daily-cloudcode-pa.googleapis.com"
 USER_AGENT = "antigravity/1.5.16"
 
 # Thresholds for anomaly detection & sanity clamping
-MAX_SINGLE_DELTA_FRACTION = 0.25
-MAX_SINGLE_DELTA_PCT = MAX_SINGLE_DELTA_FRACTION * 100.0  # 25.0%
+MAX_SINGLE_DELTA_FRACTION = 0.50
+MAX_SINGLE_DELTA_PCT = MAX_SINGLE_DELTA_FRACTION * 100.0  # 50.0%
 MAX_TURN_QUOTA_PCT = 100.0
 
 
@@ -1027,7 +1027,7 @@ class QuotaTracker:
                     continue
 
                 delta_frac = prev_frac - curr_frac
-                # Anomaly safeguard: a single polling delta on a 5h quota cannot legitimately drop > 25% (0.25).
+                # Anomaly safeguard: a single polling delta on a 5h quota cannot legitimately drop > 50% (0.50).
                 # If an external burst or quota glitch occurs, treat as baseline update without recording bogus delta.
                 if delta_frac > MAX_SINGLE_DELTA_FRACTION:
                     acc["fraction"] = curr_frac

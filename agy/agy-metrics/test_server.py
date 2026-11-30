@@ -339,7 +339,7 @@ class TestServerCore(unittest.TestCase):
                 self.assertEqual(qt._bucket_acc["gemini-5h"]["resetTime"], "2026-12-03T07:09:40Z")
                 self.assertEqual(qt._bucket_acc["gemini-5h"]["acc_reqs"], 0)
 
-    def test_quota_tracker_anomaly_safeguard_discards_spike(self):
+    def test_quota_tracker_anomaly_safeguard_discards_spike_and_allows_legitimate_drop(self):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
             models_baseline = {
@@ -347,16 +347,23 @@ class TestServerCore(unittest.TestCase):
                     "gemini-2.5-flash": {"quotaInfo": {"remainingFraction": 0.80, "resetTime": "2026-11-30T09:30:51Z"}},
                 }
             }
-            # Sudden massive 40% drop without resetTime changing
+            # 1. Legitimate heavy 30% drop (within 50% threshold) -> should be recorded
+            models_heavy_drop = {
+                "models": {
+                    "gemini-2.5-flash": {"quotaInfo": {"remainingFraction": 0.50, "resetTime": "2026-11-30T09:30:51Z"}},
+                }
+            }
+            # 2. Sudden massive 60% drop without resetTime changing -> should be discarded as anomaly
             models_spike_drop = {
                 "models": {
-                    "gemini-2.5-flash": {"quotaInfo": {"remainingFraction": 0.40, "resetTime": "2026-11-30T09:30:51Z"}},
+                    "gemini-2.5-flash": {"quotaInfo": {"remainingFraction": 0.20, "resetTime": "2026-11-30T09:30:51Z"}},
                 }
             }
             with mock.patch.object(server, "read_oauth_token", return_value=("tok-1", "2099-01-01T00:00:00Z", "u@test")), \
                  mock.patch.object(qt, "_post_v1", return_value=models_baseline):
                 self.assertTrue(qt.refresh(force=True))
 
+            # Simulate activity and verify legitimate 30% drop is preserved
             with qt._lock:
                 qt._bucket_acc["gemini-5h"]["acc_reqs"] = 1
                 qt._bucket_acc["gemini-5h"]["last_cid"] = "aaaaaaaa-0000-0000-0000-000000000001"
@@ -365,13 +372,29 @@ class TestServerCore(unittest.TestCase):
 
             qt._last_fetch_ts = 0.0
             with mock.patch.object(server, "read_oauth_token", return_value=("tok-1", "2099-01-01T00:00:00Z", "u@test")), \
+                 mock.patch.object(qt, "_post_v1", return_value=models_heavy_drop):
+                self.assertTrue(qt.refresh(force=True))
+
+            st = qt.get_state(cid="aaaaaaaa-0000-0000-0000-000000000001", active_bucket="gemini-5h")
+            self.assertEqual(len(st["convDeltas"]), 1)
+            self.assertAlmostEqual(st["convTotalDeltaPct"], 30.0, places=4)
+
+            # Now simulate anomalous drop from 0.80 to 0.20 (60% delta > 50% threshold)
+            with qt._lock:
+                qt._bucket_acc["gemini-5h"]["fraction"] = 0.80
+                qt._bucket_acc["gemini-5h"]["acc_reqs"] = 1
+                qt._bucket_acc["gemini-5h"]["last_cid"] = "aaaaaaaa-0000-0000-0000-000000000002"
+                qt._bucket_acc["gemini-5h"]["last_model"] = "Gemini 3.8 Flash (High)"
+                qt._bucket_acc["gemini-5h"]["last_req_count"] = 11
+
+            qt._last_fetch_ts = 0.0
+            with mock.patch.object(server, "read_oauth_token", return_value=("tok-1", "2099-01-01T00:00:00Z", "u@test")), \
                  mock.patch.object(qt, "_post_v1", return_value=models_spike_drop):
                 self.assertTrue(qt.refresh(force=True))
 
-            # Must NOT record delta > 25%
-            st = qt.get_state(cid="aaaaaaaa-0000-0000-0000-000000000001", active_bucket="gemini-5h")
-            self.assertEqual(st["convDeltas"], [])
-            self.assertIsNone(st["convTotalDeltaPct"])
+            # Must NOT record delta > 50%
+            st2 = qt.get_state(cid="aaaaaaaa-0000-0000-0000-000000000002", active_bucket="gemini-5h")
+            self.assertEqual(st2["convDeltas"], [])
 
     def test_fetch_buckets_deterministic_and_prefers_short_term_quota(self):
         with tempfile.TemporaryDirectory() as td:
