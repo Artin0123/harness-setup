@@ -1119,17 +1119,32 @@ class QuotaTracker:
         if new_rows:
             conn = sqlite3.connect(self.db_path, timeout=5.0)
             try:
-                conn.executemany(
-                    """
-                    INSERT INTO quota_deltas (
-                        ts, conversation_id, model, bucket_key, window, req_count, delta_reqs,
-                        delta_uncached_in, delta_cached_in, delta_think, delta_reply, delta_total_out,
-                        quota_before, quota_after, delta_fraction, reset_time
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    new_rows,
-                )
-                conn.commit()
+                filtered_rows = []
+                for row in new_rows:
+                    ts_val, cid_val, _, bkey_val, _, req_val = row[:6]
+                    exists = conn.execute(
+                        """
+                        SELECT 1 FROM quota_deltas
+                        WHERE conversation_id = ? AND bucket_key = ? AND req_count = ?
+                          AND abs(ts - ?) < 60.0
+                        LIMIT 1
+                        """,
+                        (cid_val, bkey_val, req_val, ts_val),
+                    ).fetchone()
+                    if not exists:
+                        filtered_rows.append(row)
+                if filtered_rows:
+                    conn.executemany(
+                        """
+                        INSERT INTO quota_deltas (
+                            ts, conversation_id, model, bucket_key, window, req_count, delta_reqs,
+                            delta_uncached_in, delta_cached_in, delta_think, delta_reply, delta_total_out,
+                            quota_before, quota_after, delta_fraction, reset_time
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        filtered_rows,
+                    )
+                    conn.commit()
             finally:
                 conn.close()
         return True
@@ -1361,7 +1376,7 @@ class Handler(BaseHTTPRequestHandler):
             info = {"service": "agy-metrics", "status": "ok"}
             self._send(200, "application/json; charset=utf-8", json.dumps(info, ensure_ascii=False).encode("utf-8"))
         elif parsed.path == "/api/active":
-            cid = qs.get("id", [""])[0]
+            cid = qs.get("id", [""])[0] or qs.get("cid", [""])[0] or qs.get("conversation_id", [""])[0]
             force = qs.get("refresh", ["0"])[0] in ("1", "true")
             data = get_active_payload(requested_cid=cid, force_refresh=force)
             self._send(200, "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False).encode("utf-8"))

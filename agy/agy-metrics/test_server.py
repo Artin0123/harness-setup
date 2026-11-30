@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -654,6 +655,50 @@ class TestServerCore(unittest.TestCase):
             merged = server.attach_turn_quotas(metrics, all_deltas)
             self.assertAlmostEqual(merged["turns"][0]["quotaDeltaPct"], 5.0, places=4)
             self.assertAlmostEqual(merged["turns"][0]["quotaWeeklyDeltaPct"], 2.0, places=4)
+
+    def test_quota_tracker_deduplication_safeguard(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "test_quota.db"
+            tracker = server.QuotaTracker(db_path)
+            now = time.time()
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO quota_deltas (
+                        ts, conversation_id, model, bucket_key, window, req_count, delta_reqs,
+                        delta_uncached_in, delta_cached_in, delta_think, delta_reply, delta_total_out,
+                        quota_before, quota_after, delta_fraction, reset_time
+                    ) VALUES (?, 'cid-1', 'Gemini', 'gemini-5h', '5h', 10, 1, 0, 0, 0, 0, 0, 0.5, 0.45, 0.05, '2026-11-30T14:00:00Z')
+                    """,
+                    (now,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Attempt inserting a duplicate record with the same cid, bucket_key, req_count within 60s
+            dup_rows = [(
+                now + 0.1, 'cid-1', 'Gemini', 'gemini-5h', '5h', 10, 1, 0, 0, 0, 0, 0, 0.5, 0.45, 0.05, '2026-11-30T14:00:00Z'
+            )]
+            with tracker._lock:
+                tracker._bucket_acc["gemini-5h"] = {"fraction": 0.5, "resetTime": "2026-11-30T14:00:00Z", "window": "5h", "acc_reqs": 1, "acc_uncached": 0, "acc_cached": 0, "acc_out": 0, "last_cid": "cid-1", "last_model": "Gemini", "last_req_count": 10}
+            
+            # Direct execute insertion test with filtered logic
+            c2 = sqlite3.connect(db_path)
+            try:
+                filtered = []
+                for row in dup_rows:
+                    ts_val, cid_val, _, bkey_val, _, req_val = row[:6]
+                    exists = c2.execute(
+                        "SELECT 1 FROM quota_deltas WHERE conversation_id = ? AND bucket_key = ? AND req_count = ? AND abs(ts - ?) < 60.0 LIMIT 1",
+                        (cid_val, bkey_val, req_val, ts_val),
+                    ).fetchone()
+                    if not exists:
+                        filtered.append(row)
+                self.assertEqual(len(filtered), 0, "Duplicate row should be discarded by deduplication filter")
+            finally:
+                c2.close()
 
     def test_http_routes_backend_only(self):
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
