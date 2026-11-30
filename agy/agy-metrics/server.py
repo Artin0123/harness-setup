@@ -26,10 +26,13 @@ QUOTA_DB_PATH = PLUGIN_DATA_DIR / "agy_metrics_quota.db"
 CLOUDCODE_BASE = "https://daily-cloudcode-pa.googleapis.com"
 USER_AGENT = "antigravity/1.5.16"
 
-# Thresholds for anomaly detection & sanity clamping
-MAX_SINGLE_DELTA_FRACTION = 0.50
-MAX_SINGLE_DELTA_PCT = MAX_SINGLE_DELTA_FRACTION * 100.0  # 50.0%
-MAX_TURN_QUOTA_PCT = 100.0
+# Quota accounting constants
+QUOTA_WINDOWS = {"5h": 5 * 3600, "weekly": 7 * 24 * 3600}  # window name -> length in seconds
+WINDOW_ROLLOVER_SEC = 3600.0       # a resetTime shift larger than this means the quota window was replaced
+WINDOW_START_SLACK_SEC = 60.0      # tolerance when deciding that a new window began after the previous poll
+ATTRIBUTION_TTL_SEC = 120.0        # quota drops are charged to the latest active request for this long
+QUOTA_POLL_INTERVAL_SEC = 6.0      # follow-up poll cadence after conversation activity (quota updates lag)
+QUOTA_FOLLOWUP_SEC = 60.0          # how long follow-up polling continues after the last activity
 
 
 # ---------------------------------------------------------------------------
@@ -168,7 +171,7 @@ def parse_gen_row(idx: int, data: bytes) -> dict | None:
         "contextTokens": total_ctx,
         "maxContextTokens": max_ctx,
         "totalOut": total_out,
-        "ttft": ttft,
+        "duration": (ttft or 0.0) + (streaming or 0.0),  # time to first token + streaming
         "streaming": streaming,
         "tps": tps,
     }
@@ -189,27 +192,25 @@ def parse_step_time(meta_blob: bytes | None) -> str:
     return "—"
 
 
+def aggregate_requests(reqs: list[dict]) -> dict:
+    """Sum request stats. durSum is total request time; tps uses streaming time only (pure generation speed)."""
+    cached_in = sum(r["cachedIn"] for r in reqs)
+    uncached_in = sum(r["uncachedIn"] for r in reqs)
+    total_out = sum(r["totalOut"] for r in reqs)
+    stream_sum = sum(r["streaming"] or 0.0 for r in reqs)
+    return {
+        "durSum": sum(r["duration"] for r in reqs),
+        "cachedIn": cached_in,
+        "totalIn": cached_in + uncached_in,
+        "totalOut": total_out,
+        "tps": (total_out / stream_sum) if (total_out > 0 and stream_sum > 0) else None,
+    }
+
+
 def group_by_turns(requests: list[dict], user_steps: list[tuple[int, str]]) -> list[dict]:
     if not user_steps:
-        ttft_sum = sum(r["ttft"] or 0 for r in requests)
-        stream_sum = sum(r["streaming"] or 0 for r in requests)
-        cached_in = sum(r["cachedIn"] for r in requests)
-        uncached_in = sum(r["uncachedIn"] for r in requests)
-        total_out = sum(r["totalOut"] for r in requests)
-        return [
-            {
-                "turnNo": 1,
-                "requestCount": len(requests),
-                "startReq": 1,
-                "endReq": len(requests),
-                "durSum": ttft_sum + stream_sum,
-                "cachedIn": cached_in,
-                "totalIn": cached_in + uncached_in,
-                "totalOut": total_out,
-                "tps": (total_out / stream_sum) if (total_out > 0 and stream_sum > 0) else None,
-                "time": "—",
-            }
-        ]
+        return [{"turnNo": 1, "requestCount": len(requests), "startReq": 1, "endReq": len(requests),
+                 **aggregate_requests(requests), "time": "—"}]
 
     buckets: dict[int, list[dict]] = {i: [] for i in range(len(user_steps))}
     for r in requests:
@@ -233,21 +234,12 @@ def group_by_turns(requests: list[dict], user_steps: list[tuple[int, str]]) -> l
             continue
         start_req = cum_reqs + 1
         cum_reqs += len(reqs)
-        ttft_sum = sum(r["ttft"] or 0 for r in reqs)
-        stream_sum = sum(r["streaming"] or 0 for r in reqs)
-        cached_in = sum(r["cachedIn"] for r in reqs)
-        uncached_in = sum(r["uncachedIn"] for r in reqs)
-        total_out = sum(r["totalOut"] for r in reqs)
         turns.append({
             "turnNo": i + 1,
             "requestCount": len(reqs),
             "startReq": start_req,
             "endReq": cum_reqs,
-            "durSum": ttft_sum + stream_sum,
-            "cachedIn": cached_in,
-            "totalIn": cached_in + uncached_in,
-            "totalOut": total_out,
-            "tps": (total_out / stream_sum) if (total_out > 0 and stream_sum > 0) else None,
+            **aggregate_requests(reqs),
             "time": user_steps[i][1],
         })
     return turns[::-1]
@@ -309,20 +301,7 @@ def inspect_conversation(cid: str) -> dict | None:
 
     latest = requests[-1]
     turns = group_by_turns(requests, user_steps)
-    total_cached = sum(r["cachedIn"] for r in requests)
-    total_uncached = sum(r["uncachedIn"] for r in requests)
-    total_ttft = sum(r["ttft"] or 0.0 for r in requests)
-    total_stream = sum(r["streaming"] or 0.0 for r in requests)
-    total_out = sum(r["totalOut"] for r in requests)
-    totals = {
-        "requests": len(requests),
-        "totalIn": total_cached + total_uncached,
-        "cachedIn": total_cached,
-        "uncachedIn": total_uncached,
-        "totalOut": total_out,
-        "durSum": total_ttft + total_stream,
-        "tps": (total_out / total_stream) if (total_out > 0 and total_stream > 0) else None,
-    }
+    totals = {"requests": len(requests), "uncachedIn": sum(r["uncachedIn"] for r in requests), **aggregate_requests(requests)}
     result = {
         "id": cid,
         "latest": latest,
@@ -663,11 +642,55 @@ def _win32_list_agy_pids() -> list[int]:
     return pids
 
 
-def model_to_bucket(model_name: str, window: str = "5h") -> str:
+def model_family(model_name: str) -> str:
+    """Quota is shared per family: 'gemini' or '3p' (Claude / GPT)."""
     low = (model_name or "").lower()
-    prefix = "3p" if any(k in low for k in ("claude", "opus", "sonnet", "gpt", "3p")) else "gemini"
-    win = "weekly" if window == "weekly" else "5h"
-    return f"{prefix}-{win}"
+    return "3p" if any(k in low for k in ("claude", "opus", "sonnet", "gpt", "3p")) else "gemini"
+
+
+def parse_quota_groups(groups: list | None) -> dict[str, dict]:
+    """Map API quota groups to {"<family>-<window>": {"remainingFraction", "resetTime"}}."""
+    out: dict[str, dict] = {}
+    for g in groups or []:
+        name = str(g.get("displayName") or g.get("name") or "").lower()
+        if "gemini" in name:
+            family = "gemini"
+        elif any(k in name for k in ("claude", "gpt", "3p")):
+            family = "3p"
+        else:
+            continue
+        for b in g.get("buckets", []):
+            window = b.get("window")
+            frac = b.get("remainingFraction")
+            if frac is None:
+                frac = b.get("remaining_fraction")
+            if frac is None or window not in QUOTA_WINDOWS:
+                continue
+            out.setdefault(f"{family}-{window}", {
+                "remainingFraction": float(frac),
+                "resetTime": b.get("resetTime") or b.get("reset_time") or "",
+            })
+    return out
+
+
+def window_usage(window: str, prev: dict, fraction: float, reset_ts: float) -> float:
+    """Quota fraction consumed between two polls of one bucket.
+
+    * Same window: the drop in remaining fraction. A rise is jitter and consumes nothing, but it
+      becomes the new baseline, so 35% -> 36% -> 34% consumes 2%.
+    * Window replaced (resetTime moved by more than an hour, in either direction): the old window's
+      leftover is unknowable, so it is ignored. The new window's usage (1 - remaining) is counted
+      only when the new window provably began after the previous poll (start = resetTime - length);
+      otherwise earlier usage cannot be attributed to this interval and nothing is counted.
+      e.g. 37% -> 35% -> 100% -> 97% consumes 2% + 0% + 3% = 5%.
+    """
+    prev_reset = prev["resetTs"]
+    if prev_reset > 0 and reset_ts > 0 and abs(reset_ts - prev_reset) > WINDOW_ROLLOVER_SEC:
+        if reset_ts - QUOTA_WINDOWS[window] >= prev["polledAt"] - WINDOW_START_SLACK_SEC:
+            return max(0.0, 1.0 - fraction)
+        return 0.0
+    return max(0.0, prev["fraction"] - fraction)
+
 
 
 class QuotaTracker:
@@ -683,13 +706,14 @@ class QuotaTracker:
         self._last_email: str | None = None
         self._error: str | None = None
         self._version: int = 0
-        self._buckets: dict[str, dict] = {}
 
-        # Watermarks for correlating DB token deltas to quota drops:
-        # conv_id -> { requests, uncachedIn, cachedIn, totalOut, model }
-        self._conv_watermarks: dict[str, dict] = {}
-        # bucket_key -> { fraction, resetTime, window, acc_reqs, acc_uncached, acc_cached, acc_out, last_cid, last_model }
-        self._bucket_acc: dict[str, dict] = {}
+        # conversation id -> last seen request count (detects new requests)
+        self._conv_requests: dict[str, int] = {}
+        # Latest conversation activity that quota drops are charged to:
+        # {"cid", "reqCount", "family", "ts"}
+        self._active: dict | None = None
+        # bucket key -> {"fraction", "resetTs", "polledAt"} from the previous poll
+        self._baseline: dict[str, dict] = {}
 
         self._init_db()
 
@@ -698,37 +722,20 @@ class QuotaTracker:
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
-            # If table exists without window column, drop it to recreate cleanly without old inaccurate data
-            tbl_info = conn.execute("PRAGMA table_info(quota_deltas)").fetchall()
-            col_names = [r[1] for r in tbl_info]
-            if tbl_info and "window" not in col_names:
-                conn.execute("DROP TABLE quota_deltas")
+            # One row per observed quota drop, charged to a conversation's request.
             conn.execute(
                 """
-                CREATE TABLE IF NOT EXISTS quota_deltas (
+                CREATE TABLE IF NOT EXISTS quota_usage (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts REAL NOT NULL,
                     conversation_id TEXT NOT NULL,
-                    model TEXT NOT NULL,
-                    bucket_key TEXT NOT NULL,
-                    window TEXT NOT NULL DEFAULT '5h',
+                    window TEXT NOT NULL,
                     req_count INTEGER NOT NULL,
-                    delta_reqs INTEGER NOT NULL,
-                    delta_uncached_in INTEGER NOT NULL,
-                    delta_cached_in INTEGER NOT NULL,
-                    delta_think INTEGER NOT NULL,
-                    delta_reply INTEGER NOT NULL,
-                    delta_total_out INTEGER NOT NULL,
-                    quota_before REAL NOT NULL,
-                    quota_after REAL NOT NULL,
-                    delta_fraction REAL NOT NULL,
-                    reset_time TEXT NOT NULL
+                    used_fraction REAL NOT NULL
                 )
                 """
             )
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_qd_bucket_ts ON quota_deltas(bucket_key, ts DESC)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_qd_conv_ts ON quota_deltas(conversation_id, ts DESC)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_qd_conv_win ON quota_deltas(conversation_id, window, ts DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_qu_conv ON quota_usage(conversation_id)")
             conn.commit()
         finally:
             conn.close()
@@ -748,61 +755,21 @@ class QuotaTracker:
             return json.loads(resp.read().decode("utf-8"))
 
     def record_conversation_activity(self, cid: str) -> bool:
-        """Inspect a conversation's latest totals and accumulate token deltas since last check.
-        Returns True if new requests were observed."""
+        """Note a conversation's latest request count. Returns True if new requests appeared,
+        in which case later quota drops are charged to that conversation's newest request."""
         if not cid:
             return False
         info = inspect_conversation(cid)
         if not info or not info.get("totals") or not info.get("latest"):
             return False
-        t = info["totals"]
-        model = info["latest"].get("model", "")
-        b_5h = model_to_bucket(model, "5h")
-        b_wk = model_to_bucket(model, "weekly")
-
+        requests = info["totals"]["requests"]
+        family = model_family(info["latest"].get("model", ""))
         with self._lock:
-            prev = self._conv_watermarks.get(cid)
-            curr = {
-                "requests": t["requests"],
-                "uncachedIn": t["uncachedIn"],
-                "cachedIn": t["cachedIn"],
-                "totalOut": t["totalOut"],
-                "model": model,
-            }
-            self._conv_watermarks[cid] = curr
-            if prev is None:
-                # First time seeing this conversation since server start: establish baseline
+            prev = self._conv_requests.get(cid)
+            self._conv_requests[cid] = requests
+            if prev is None or requests <= prev:
                 return False
-
-            d_reqs = curr["requests"] - prev["requests"]
-            if d_reqs <= 0:
-                return False
-
-            d_uncached = max(0, curr["uncachedIn"] - prev["uncachedIn"])
-            d_cached = max(0, curr["cachedIn"] - prev["cachedIn"])
-            d_out = max(0, curr["totalOut"] - prev["totalOut"])
-
-            for bkey in (b_5h, b_wk):
-                win = "weekly" if "weekly" in bkey else "5h"
-                acc = self._bucket_acc.setdefault(bkey, {
-                    "fraction": None,
-                    "resetTime": "",
-                    "window": win,
-                    "acc_reqs": 0,
-                    "acc_uncached": 0,
-                    "acc_cached": 0,
-                    "acc_out": 0,
-                    "last_cid": cid,
-                    "last_model": model,
-                    "last_req_count": curr["requests"],
-                })
-                acc["acc_reqs"] += d_reqs
-                acc["acc_uncached"] += d_uncached
-                acc["acc_cached"] += d_cached
-                acc["acc_out"] += d_out
-                acc["last_cid"] = cid
-                acc["last_model"] = model
-                acc["last_req_count"] = curr["requests"]
+            self._active = {"cid": cid, "reqCount": requests, "family": family, "ts": time.time()}
             return True
 
     def seed_watermarks(self) -> None:
@@ -835,8 +802,7 @@ class QuotaTracker:
         return False
 
     def _fetch_buckets_from_ls(self) -> dict[str, dict] | None:
-        """Attempt to fetch quota groups from local Antigravity Language Server RPC.
-        Returns canonical buckets if successful, or None."""
+        """Fetch quota groups from the local Antigravity Language Server RPC, or None."""
         ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
         csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
         if not ls_addr or not csrf:
@@ -845,78 +811,32 @@ class QuotaTracker:
             req = urllib.request.Request(
                 f"http://{ls_addr}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
                 data=b"{}",
-                headers={
-                    "x-antigravity-csrf-token": csrf,
-                    "Content-Type": "application/json",
-                },
+                headers={"x-antigravity-csrf-token": csrf, "Content-Type": "application/json"},
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=3.0) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            groups = data.get("response", {}).get("groups", [])
-            if not groups:
-                return None
-            buckets: dict[str, dict] = {}
-            for g in groups:
-                gn = str(g.get("displayName") or g.get("name") or "").lower()
-                for b in g.get("buckets", []):
-                    w = b.get("window")
-                    frac = b.get("remainingFraction") if b.get("remainingFraction") is not None else b.get("remaining_fraction")
-                    if frac is None:
-                        continue
-                    rt = b.get("resetTime") or b.get("reset_time") or ""
-                    if "gemini" in gn:
-                        if w == "5h":
-                            buckets["gemini-5h"] = {"bucketId": "gemini-5h", "remainingFraction": float(frac), "resetTime": rt, "window": "5h"}
-                        elif w == "weekly":
-                            buckets["gemini-weekly"] = {"bucketId": "gemini-weekly", "remainingFraction": float(frac), "resetTime": rt, "window": "weekly"}
-                    elif any(k in gn for k in ("claude", "gpt", "3p")):
-                        if w == "5h":
-                            buckets["3p-5h"] = {"bucketId": "3p-5h", "remainingFraction": float(frac), "resetTime": rt, "window": "5h"}
-                        elif w == "weekly":
-                            buckets["3p-weekly"] = {"bucketId": "3p-weekly", "remainingFraction": float(frac), "resetTime": rt, "window": "weekly"}
-            if "gemini-5h" in buckets or "3p-5h" in buckets:
-                return buckets
+            return parse_quota_groups(data.get("response", {}).get("groups")) or None
         except Exception:
-            pass
-        return None
+            return None
 
     def _fetch_buckets(self, token: str) -> dict[str, dict]:
-        # 1. Prefer local Language Server (fastest & complete dual-window data)
-        ls_res = self._fetch_buckets_from_ls()
-        if ls_res and ("gemini-5h" in ls_res or "gemini-weekly" in ls_res) and ("3p-5h" in ls_res or "3p-weekly" in ls_res):
-            return ls_res
+        # 1. Prefer the local Language Server (fast, complete dual-window data)
+        buckets = self._fetch_buckets_from_ls() or {}
+        if len(buckets) == 4:
+            return buckets
 
-        buckets: dict[str, dict] = dict(ls_res) if ls_res else {}
-
-        # 2. Query Google Cloud Code retrieveUserQuotaSummary
+        # 2. Fill the gaps from Google Cloud Code retrieveUserQuotaSummary
         try:
             summary = self._post_v1("/v1internal:retrieveUserQuotaSummary", token, {})
-            for g in summary.get("groups", []):
-                gn = str(g.get("displayName") or g.get("name") or "").lower()
-                for b in g.get("buckets", []):
-                    w = b.get("window")
-                    frac = b.get("remainingFraction") if b.get("remainingFraction") is not None else b.get("remaining_fraction")
-                    if frac is None:
-                        continue
-                    rt = b.get("resetTime") or b.get("reset_time") or ""
-                    if "gemini" in gn:
-                        if w == "5h" and "gemini-5h" not in buckets:
-                            buckets["gemini-5h"] = {"bucketId": "gemini-5h", "remainingFraction": float(frac), "resetTime": rt, "window": "5h"}
-                        elif w == "weekly" and "gemini-weekly" not in buckets:
-                            buckets["gemini-weekly"] = {"bucketId": "gemini-weekly", "remainingFraction": float(frac), "resetTime": rt, "window": "weekly"}
-                    elif any(k in gn for k in ("claude", "gpt", "3p")):
-                        if w == "5h" and "3p-5h" not in buckets:
-                            buckets["3p-5h"] = {"bucketId": "3p-5h", "remainingFraction": float(frac), "resetTime": rt, "window": "5h"}
-                        elif w == "weekly" and "3p-weekly" not in buckets:
-                            buckets["3p-weekly"] = {"bucketId": "3p-weekly", "remainingFraction": float(frac), "resetTime": rt, "window": "weekly"}
+            for key, val in parse_quota_groups(summary.get("groups")).items():
+                buckets.setdefault(key, val)
         except urllib.error.HTTPError as he:
             if he.code == 401 or not buckets:
                 raise
         except Exception:
             if not buckets:
                 raise
-
         return buckets
 
     def _try_cli_refresh_token(self, stale_token: str) -> tuple[str | None, str | None, str | None]:
@@ -986,9 +906,6 @@ class QuotaTracker:
                 self._error = err_msg
             return False
 
-        # Correlate quota drops with accumulated token deltas
-        new_rows: list[tuple] = []
-        ts_now = time.time()
         with self._lock:
             self._error = None
             self._version += 1
@@ -997,255 +914,61 @@ class QuotaTracker:
             account_switched = bool(curr_email and prev_email and curr_email != prev_email)
             if curr_email:
                 self._last_email = curr_email
-            self._buckets = dict(buckets)
             if account_switched:
-                # Reset all bucket baselines on account switch to avoid bogus cross-account deltas
-                self._conv_watermarks.clear()
-                self._bucket_acc = {
-                    bkey: {
-                        "fraction": binfo["remainingFraction"],
-                        "resetTime": binfo.get("resetTime", ""),
-                        "window": binfo.get("window") or ("weekly" if "weekly" in bkey else "5h"),
-                        "acc_reqs": 0,
-                        "acc_uncached": 0,
-                        "acc_cached": 0,
-                        "acc_out": 0,
-                        "last_cid": "",
-                        "last_model": "",
-                        "last_req_count": 0,
-                    }
-                    for bkey, binfo in buckets.items()
-                }
-                return True
+                # Another account has unrelated quota: restart every baseline, charge nothing.
+                self._conv_requests.clear()
+                self._active = None
+                self._baseline = {}
+            rows = self._apply_poll(buckets, time.time())
 
-            for bkey, binfo in buckets.items():
-                curr_frac = binfo["remainingFraction"]
-                curr_reset = binfo.get("resetTime", "")
-                win = binfo.get("window") or ("weekly" if "weekly" in bkey else "5h")
-                acc = self._bucket_acc.get(bkey)
-                if acc is None:
-                    self._bucket_acc[bkey] = {
-                        "fraction": curr_frac,
-                        "resetTime": curr_reset,
-                        "window": win,
-                        "acc_reqs": 0,
-                        "acc_uncached": 0,
-                        "acc_cached": 0,
-                        "acc_out": 0,
-                        "last_cid": "",
-                        "last_model": "",
-                        "last_req_count": 0,
-                    }
-                    continue
-
-                prev_frac = acc["fraction"]
-                prev_reset = acc["resetTime"]
-
-                # 1. First baseline initialization
-                if prev_frac is None:
-                    acc["fraction"] = curr_frac
-                    acc["resetTime"] = curr_reset
-                    acc["acc_reqs"] = 0
-                    acc["acc_uncached"] = 0
-                    acc["acc_cached"] = 0
-                    acc["acc_out"] = 0
-                    continue
-
-                # 2. Upward quota jump (window reset or quota restored)
-                if curr_frac > prev_frac + 1e-6:
-                    acc["fraction"] = curr_frac
-                    acc["resetTime"] = curr_reset
-                    acc["acc_reqs"] = 0
-                    acc["acc_uncached"] = 0
-                    acc["acc_cached"] = 0
-                    acc["acc_out"] = 0
-                    continue
-
-                # 3. Quota remained unchanged
-                if abs(curr_frac - prev_frac) <= 1e-6:
-                    # Update resetTime (e.g. rolling window drift) without wiping accumulated requests!
-                    acc["resetTime"] = curr_reset
-                    continue
-
-                # 4. Quota decreased (curr_frac < prev_frac - 1e-6)
-                delta_frac = prev_frac - curr_frac
-
-                # Check if this decrease occurred across a true window jump (resetTime shifted by > 1 hour)
-                prev_reset_ts = _parse_iso_ts(prev_reset)
-                curr_reset_ts = _parse_iso_ts(curr_reset)
-                true_window_jump = bool(prev_reset_ts > 0 and curr_reset_ts > 0 and abs(curr_reset_ts - prev_reset_ts) > 3600)
-
-                # Anomaly safeguard: a single polling delta cannot legitimately drop > 50% (0.50),
-                # and cross-window transitions (> 1h jump) should reset baseline without recording bogus delta.
-                if delta_frac > MAX_SINGLE_DELTA_FRACTION or true_window_jump:
-                    acc["fraction"] = curr_frac
-                    acc["resetTime"] = curr_reset
-                    acc["acc_reqs"] = 0
-                    acc["acc_uncached"] = 0
-                    acc["acc_cached"] = 0
-                    acc["acc_out"] = 0
-                    continue
-
-                if delta_frac > 1e-7 and acc["acc_reqs"] > 0:
-                    new_rows.append((
-                        ts_now,
-                        acc["last_cid"],
-                        acc["last_model"],
-                        bkey,
-                        win,
-                        acc["last_req_count"],
-                        acc["acc_reqs"],
-                        acc["acc_uncached"],
-                        acc["acc_cached"],
-                        0,
-                        0,
-                        acc["acc_out"],
-                        prev_frac,
-                        curr_frac,
-                        delta_frac,
-                        curr_reset,
-                    ))
-                    acc["fraction"] = curr_frac
-                    acc["resetTime"] = curr_reset
-                    acc["acc_reqs"] = 0
-                    acc["acc_uncached"] = 0
-                    acc["acc_cached"] = 0
-                    acc["acc_out"] = 0
-                elif delta_frac > 1e-7:
-                    # Quota dropped from another client/session; update baseline so future deltas stay clean
-                    acc["fraction"] = curr_frac
-                    acc["resetTime"] = curr_reset
-
-        if new_rows:
+        if rows:
             conn = sqlite3.connect(self.db_path, timeout=5.0)
             try:
-                filtered_rows = []
-                for row in new_rows:
-                    ts_val, cid_val, _, bkey_val, _, req_val = row[:6]
-                    exists = conn.execute(
-                        """
-                        SELECT 1 FROM quota_deltas
-                        WHERE conversation_id = ? AND bucket_key = ? AND req_count = ?
-                          AND abs(ts - ?) < 60.0
-                        LIMIT 1
-                        """,
-                        (cid_val, bkey_val, req_val, ts_val),
-                    ).fetchone()
-                    if not exists:
-                        filtered_rows.append(row)
-                if filtered_rows:
-                    conn.executemany(
-                        """
-                        INSERT INTO quota_deltas (
-                            ts, conversation_id, model, bucket_key, window, req_count, delta_reqs,
-                            delta_uncached_in, delta_cached_in, delta_think, delta_reply, delta_total_out,
-                            quota_before, quota_after, delta_fraction, reset_time
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        filtered_rows,
-                    )
-                    conn.commit()
+                conn.executemany(
+                    "INSERT INTO quota_usage (ts, conversation_id, window, req_count, used_fraction) VALUES (?, ?, ?, ?, ?)",
+                    rows,
+                )
+                conn.commit()
             finally:
                 conn.close()
         return True
 
-    def _query_conv_deltas(self, cid: str | None) -> list[dict]:
+    def _apply_poll(self, buckets: dict[str, dict], now: float) -> list[tuple]:
+        """Compare a fresh poll with the previous one and return quota_usage rows to store.
+        Always advances the baselines. Caller must hold self._lock."""
+        active = self._active
+        if active and now - active["ts"] > ATTRIBUTION_TTL_SEC:
+            active = None
+        rows: list[tuple] = []
+        for key, info in buckets.items():
+            family, window = key.split("-", 1)
+            frac = info["remainingFraction"]
+            reset_ts = _parse_iso_ts(info.get("resetTime"))
+            prev = self._baseline.get(key)
+            self._baseline[key] = {"fraction": frac, "resetTs": reset_ts, "polledAt": now}
+            if prev is None or active is None or family != active["family"]:
+                continue
+            used = window_usage(window, prev, frac, reset_ts)
+            if used > 1e-7:
+                rows.append((now, active["cid"], window, active["reqCount"], used))
+        return rows
+
+    def usage_rows(self, cid: str) -> list[tuple[str, int, float]]:
+        """(window, req_count, used_pct) for every quota drop charged to a conversation."""
         if not cid:
             return []
         conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=2.0)
         try:
-            conv_rows = conn.execute(
-                """
-                SELECT bucket_key, window, req_count, delta_fraction, ts
-                FROM quota_deltas
-                WHERE conversation_id = ? AND delta_fraction <= ?
-                ORDER BY ts DESC
-                """,
-                (cid, MAX_SINGLE_DELTA_FRACTION),
+            rows = conn.execute(
+                "SELECT window, req_count, used_fraction FROM quota_usage WHERE conversation_id = ?", (cid,)
             ).fetchall()
         finally:
             conn.close()
-        return [
-            {
-                "bucketKey": r[0],
-                "window": r[1],
-                "reqCount": r[2],
-                "deltaFraction": r[3],
-                "deltaPct": round(r[3] * 100.0, 4),
-                "ts": r[4],
-            }
-            for r in conv_rows
-        ]
+        return [(w, req, frac * 100.0) for w, req, frac in rows]
 
-    def get_state(self, cid: str | None = None, active_model: str = "", active_bucket: str | None = None) -> dict:
+    def error(self) -> str | None:
         with self._lock:
-            meta = {
-                "lastUpdatedMs": int(self._last_fetch_ts * 1000) if self._last_fetch_ts else 0,
-                "error": self._error,
-                "version": self._version,
-            }
-            raw_buckets = dict(self._buckets)
-
-        if active_bucket and not active_model:
-            b_5h = active_bucket.replace("-weekly", "-5h") if "-weekly" in active_bucket else active_bucket
-            b_wk = active_bucket.replace("-5h", "-weekly") if "-5h" in active_bucket else active_bucket
-        else:
-            b_5h = model_to_bucket(active_model, "5h")
-            b_wk = model_to_bucket(active_model, "weekly")
-
-        info_5h = raw_buckets.get(b_5h) or {}
-        info_wk = raw_buckets.get(b_wk) or {}
-
-        active_quota = {
-            "bucketId": b_5h,
-            "window": "5h",
-            "remainingFraction": info_5h.get("remainingFraction"),
-            "remainingPct": round(info_5h["remainingFraction"] * 100.0, 2) if info_5h.get("remainingFraction") is not None else None,
-            "resetTime": info_5h.get("resetTime", ""),
-        }
-        weekly_quota = {
-            "bucketId": b_wk,
-            "window": "weekly",
-            "remainingFraction": info_wk.get("remainingFraction"),
-            "remainingPct": round(info_wk["remainingFraction"] * 100.0, 2) if info_wk.get("remainingFraction") is not None else None,
-            "resetTime": info_wk.get("resetTime", ""),
-        }
-
-        conv_deltas = self._query_conv_deltas(cid)
-        deltas_5h = [
-            d for d in conv_deltas
-            if (d.get("window") == "5h" or str(d.get("bucketKey", "")).endswith("-5h"))
-            and d.get("deltaPct", 0) <= MAX_SINGLE_DELTA_PCT
-        ]
-        deltas_weekly = [
-            d for d in conv_deltas
-            if (d.get("window") == "weekly" or "weekly" in str(d.get("bucketKey", "")))
-            and d.get("deltaPct", 0) <= MAX_SINGLE_DELTA_PCT
-        ]
-
-        total_5h_pct = round(sum(d["deltaPct"] for d in deltas_5h), 4) if deltas_5h else None
-        total_weekly_pct = round(sum(d["deltaPct"] for d in deltas_weekly), 4) if deltas_weekly else None
-
-        return {
-            **meta,
-            "activeBucket": b_5h,
-            "activeQuota": active_quota,
-            "weeklyQuota": weekly_quota,
-            "buckets": {
-                k: {
-                    "bucketId": k,
-                    "window": v.get("window") or ("weekly" if "weekly" in k else "5h"),
-                    "remainingFraction": v.get("remainingFraction"),
-                    "remainingPct": round(v["remainingFraction"] * 100.0, 2) if v.get("remainingFraction") is not None else None,
-                    "resetTime": v.get("resetTime", ""),
-                }
-                for k, v in raw_buckets.items()
-            },
-            "convDeltas": deltas_5h,
-            "convWeeklyDeltas": deltas_weekly,
-            "convTotalDeltaPct": total_5h_pct,
-            "convWeeklyTotalDeltaPct": total_weekly_pct,
-        }
+            return self._error
 
     def version(self) -> int:
         with self._lock:
@@ -1256,57 +979,50 @@ QUOTA_TRACKER = QuotaTracker(QUOTA_DB_PATH)
 
 
 def start_quota_watcher() -> None:
-    """Background event-driven watcher: refreshes quota when conversations/*.db or OAuth token changes."""
+    """Background watcher: polls quota after conversation activity (quota updates lag the request,
+    so polling continues for a while) and whenever the OAuth account changes."""
     def _loop():
         QUOTA_TRACKER.seed_watermarks()
         QUOTA_TRACKER.refresh(force=True)
         last_sig = snapshot_signature()
-        pending_refresh_at: float = 0.0
+        next_poll = 0.0
+        poll_until = 0.0
         tick = 0
         while True:
             time.sleep(0.8)
             tick += 1
+            now = time.time()
             sig = snapshot_signature()
             if sig[:3] != last_sig[:3]:
                 last_sig = sig
                 cid = sig[3]
                 if cid and QUOTA_TRACKER.record_conversation_activity(cid):
-                    # Debounce 1.5s to coalesce rapid tool-call bursts
-                    pending_refresh_at = time.time() + 1.5
-            if pending_refresh_at and time.time() >= pending_refresh_at:
-                pending_refresh_at = 0.0
-                QUOTA_TRACKER.refresh(force=False, min_interval=10.0)
+                    next_poll = now + 1.5  # coalesce rapid tool-call bursts
+                    poll_until = now + QUOTA_FOLLOWUP_SEC
+            if next_poll and now >= next_poll:
+                QUOTA_TRACKER.refresh(force=False, min_interval=QUOTA_POLL_INTERVAL_SEC)
+                next_poll = now + QUOTA_POLL_INTERVAL_SEC
+                if next_poll > poll_until:
+                    next_poll = 0.0
             elif tick % 3 == 0 and QUOTA_TRACKER.has_auth_change():
                 QUOTA_TRACKER.refresh(force=True)
 
     threading.Thread(target=_loop, daemon=True).start()
 
 
-def attach_turn_quotas(metrics: dict | None, conv_deltas: list[dict]) -> dict | None:
-    """Return a shallow copy of metrics with per-conversation 5h and weekly quota deltas merged into each turn."""
-    if not metrics or not metrics.get("turns") or not conv_deltas:
+def attach_turn_quotas(metrics: dict | None, usage: list[tuple[str, int, float]]) -> dict | None:
+    """Return a shallow copy of metrics with each turn's 5h / weekly quota usage summed in."""
+    if not metrics or not metrics.get("turns") or not usage:
         return metrics
     turns_out = []
     for turn in metrics["turns"]:
-        s_req = turn.get("startReq", 0)
-        e_req = turn.get("endReq", 0)
-        matched_5h = [
-            d["deltaPct"] for d in conv_deltas
-            if s_req and e_req and s_req <= d.get("reqCount", 0) <= e_req
-            and (d.get("window") == "5h" or str(d.get("bucketKey", "")).endswith("-5h") or "window" not in d)
-            and d.get("deltaPct", 0) <= MAX_SINGLE_DELTA_PCT
-        ]
-        matched_wk = [
-            d["deltaPct"] for d in conv_deltas
-            if s_req and e_req and s_req <= d.get("reqCount", 0) <= e_req
-            and (d.get("window") == "weekly" or "weekly" in str(d.get("bucketKey", "")))
-            and d.get("deltaPct", 0) <= MAX_SINGLE_DELTA_PCT
-        ]
+        s_req, e_req = turn.get("startReq", 0), turn.get("endReq", 0)
         t_obj = dict(turn)
-        if matched_5h:
-            t_obj["quotaDeltaPct"] = min(MAX_TURN_QUOTA_PCT, round(sum(matched_5h), 4))
-        if matched_wk:
-            t_obj["quotaWeeklyDeltaPct"] = min(MAX_TURN_QUOTA_PCT, round(sum(matched_wk), 4))
+        if s_req and e_req:
+            for window, field in (("5h", "quota5hPct"), ("weekly", "quotaWeeklyPct")):
+                hits = [pct for w, req, pct in usage if w == window and s_req <= req <= e_req]
+                if hits:
+                    t_obj[field] = round(sum(hits), 4)
         turns_out.append(t_obj)
     return {**metrics, "turns": turns_out}
 
@@ -1326,19 +1042,19 @@ def get_active_payload(requested_cid: str = "", force_refresh: bool = False) -> 
 
     metrics = inspect_conversation(cid) if cid else None
     has_latest = bool(metrics and metrics.get("latest"))
-    model_name = metrics["latest"].get("model", "") if has_latest else ""
     account_email = get_conversation_last_account(cid) if (cid and has_latest) else ""
-    active_bucket = model_to_bucket(model_name, "5h")
-    quota = QUOTA_TRACKER.get_state(cid=cid or None, active_model=model_name, active_bucket=active_bucket)
-    all_deltas = (quota.get("convDeltas") or []) + (quota.get("convWeeklyDeltas") or [])
-    metrics = attach_turn_quotas(metrics, all_deltas)
+    usage = QUOTA_TRACKER.usage_rows(cid)
+    totals = {w: round(sum(pct for uw, _, pct in usage if uw == w), 4) for w in QUOTA_WINDOWS if any(uw == w for uw, _, _ in usage)}
 
     return {
         "conversation": conv_meta,
-        "metrics": metrics,
+        "metrics": attach_turn_quotas(metrics, usage),
         "accountEmail": account_email,
-        "activeBucket": active_bucket,
-        "quota": quota,
+        "quota": {
+            "error": QUOTA_TRACKER.error(),
+            "total5hPct": totals.get("5h"),
+            "totalWeeklyPct": totals.get("weekly"),
+        },
     }
 
 

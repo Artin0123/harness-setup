@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         agy-metrics Remote Control 內嵌上下文監控
 // @namespace    https://github.com/Artin0123/harness-setup
-// @version      2.2.1
+// @version      2.3.0
 // @description  在 antigravity.google.com 對話框模型選擇器右側內嵌上下文進度環按鈕，即時顯示對話統計與雙週期 (weekly / 5h) 額度消耗，支援手機橫向滑動、動態高度貼合標題欄與區網主機 IP 連線（連接本機或區網 agy-metrics；支援跨網域 iframe 與 Google Trusted Types）。
 // @updateURL    https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @downloadURL  https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
@@ -417,8 +417,8 @@
     metrics: null,
     accountEmail: '',
     quota: quota
-      ? { ...quota, convDeltas: [], convWeeklyDeltas: [], convTotalDeltaPct: null, convWeeklyTotalDeltaPct: null }
-      : { convDeltas: [], convWeeklyDeltas: [], convTotalDeltaPct: null, convWeeklyTotalDeltaPct: null },
+      ? { ...quota, total5hPct: null, totalWeeklyPct: null }
+      : { total5hPct: null, totalWeeklyPct: null },
   });
 
   const normalizeActiveData = (data) => {
@@ -761,7 +761,7 @@
     const convId = lastData.conversation?.id || '';
     const accountEmail = lastData.accountEmail || '';
     const displayErr = q.error || '';
-    const renderKey = `${convId}|${m?.mtimeMs || 0}|${t?.requests || 0}|${l?.model || ''}|${accountEmail}|${l?.contextTokens ?? ''}|${l?.maxContextTokens ?? ''}|${q.convTotalDeltaPct ?? ''}|${q.convWeeklyTotalDeltaPct ?? ''}|${displayErr}`;
+    const renderKey = `${convId}|${m?.mtimeMs || 0}|${t?.requests || 0}|${l?.model || ''}|${accountEmail}|${l?.contextTokens ?? ''}|${l?.maxContextTokens ?? ''}|${q.total5hPct ?? ''}|${q.totalWeeklyPct ?? ''}|${displayErr}`;
     if (renderKey === lastRenderKey) return;
     lastRenderKey = renderKey;
     lastHostPromptKey = '';
@@ -777,7 +777,7 @@
     const children = [];
     if (displayErr) children.push(h('div', { className: 'err-banner' }, displayErr));
 
-    const convDeltaTotal = q.convTotalDeltaPct;
+    const convDeltaTotal = q.total5hPct;
     const modelText = l?.model || '—';
     const accountText = accountEmail || '—';
     const usedCtxNode = l && l.contextTokens != null
@@ -840,7 +840,7 @@
                   h('td', null, tr.tps ? tr.tps.toFixed(1) : '—'),
                   h('td', null, `${fmtTok(tr.totalIn)} (${fmtTok(tr.cachedIn)})`),
                   h('td', null, fmtTok(tr.totalOut)),
-                  h('td', null, renderDeltaCell(tr.quotaWeeklyDeltaPct, tr.quotaDeltaPct)),
+                  h('td', null, renderDeltaCell(tr.quotaWeeklyPct, tr.quota5hPct)),
                   h('td', null, tr.time || '—')
                 )
               )
@@ -859,7 +859,7 @@
             h('td', null, t && t.tps ? t.tps.toFixed(1) : '—'),
             h('td', null, t ? `${fmtTok(t.totalIn)} (${fmtTok(t.cachedIn)})` : '—'),
             h('td', null, t ? fmtTok(t.totalOut) : '—'),
-            h('td', null, renderDeltaCell(q.convWeeklyTotalDeltaPct, convDeltaTotal)),
+            h('td', null, renderDeltaCell(q.totalWeeklyPct, convDeltaTotal)),
             h('td', null, `${turns.length} 輪對話`)
           )
         )
