@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         agy-metrics Remote Control 內嵌上下文監控
 // @namespace    https://github.com/Artin0123/harness-setup
-// @version      2.2.0
-// @description  在 antigravity.google.com 對話框模型選擇器右側內嵌上下文進度環按鈕，即時顯示對話統計與雙週期（5h / 週）額度消耗，支援手機橫向滑動、動態高度貼合標題欄與區網主機 IP 連線（連接本機或區網 agy-metrics；支援跨網域 iframe 與 Google Trusted Types）。
+// @version      2.2.1
+// @description  在 antigravity.google.com 對話框模型選擇器右側內嵌上下文進度環按鈕，即時顯示對話統計與雙週期 (weekly / 5h) 額度消耗，支援手機橫向滑動、動態高度貼合標題欄與區網主機 IP 連線（連接本機或區網 agy-metrics；支援跨網域 iframe 與 Google Trusted Types）。
 // @updateURL    https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @downloadURL  https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @match        https://antigravity.google.com/*
@@ -297,33 +297,13 @@
     .table-body tbody tr:last-child td { border-bottom: none; }
     .table-foot td { font-weight: 700; color: #f1f5f9; }
 
-    col:nth-child(1) { width: 10%; }
-    col:nth-child(2) { width: 13%; }
-    col:nth-child(3) { width: 10%; }
-    col:nth-child(4) { width: 22%; }
-    col:nth-child(5) { width: 11%; }
-    col:nth-child(6) { width: 18%; }
+    col:nth-child(1) { width: 9%; }
+    col:nth-child(2) { width: 11%; }
+    col:nth-child(3) { width: 9%; }
+    col:nth-child(4) { width: 21%; }
+    col:nth-child(5) { width: 10%; }
+    col:nth-child(6) { width: 24%; }
     col:nth-child(7) { width: 16%; }
-
-    .delta-stack {
-      display: inline-flex;
-      flex-direction: column;
-      gap: 1px;
-      line-height: 1.25;
-      vertical-align: middle;
-    }
-    .delta-line-5h {
-      color: #f5b942;
-      font-size: 13px;
-      font-variant-numeric: tabular-nums;
-      white-space: nowrap;
-    }
-    .delta-line-wk {
-      color: #b794f4;
-      font-size: 12px;
-      font-variant-numeric: tabular-nums;
-      white-space: nowrap;
-    }
 
     .host-box {
       background: #171a23;
@@ -820,18 +800,15 @@
       )
     );
 
-    const renderDeltaNode = (d5h, dWk) => {
-      const has5h = d5h != null;
-      const hasWk = dWk != null;
-      if (!has5h && !hasWk) return '—';
-      const lines = [];
-      if (has5h) {
-        lines.push(h('span', { className: 'delta-line-5h' }, `5h: ${d5h.toFixed(3)}%`));
-      }
-      if (hasWk) {
-        lines.push(h('span', { className: 'delta-line-wk' }, `週: ${dWk.toFixed(3)}%`));
-      }
-      return h('div', { className: 'delta-stack' }, ...lines);
+    const fmtDeltaPct = (v) => {
+      if (v == null) return '—';
+      const r = Math.round((Number(v) + Number.EPSILON) * 100) / 100;
+      return `${r.toFixed(2)}%`;
+    };
+
+    const renderDeltaCell = (dWk, d5h) => {
+      if (dWk == null && d5h == null) return '—';
+      return `${fmtDeltaPct(dWk)} / ${fmtDeltaPct(d5h)}`;
     };
 
     const tableHead = h('div', { className: 'table-head' },
@@ -844,7 +821,7 @@
             h('th', null, 'TPS'),
             h('th', null, '輸入 (已快取)'),
             h('th', null, '輸出'),
-            h('th', null, '額度扣減 (5h / 週)'),
+            h('th', null, '額度扣減 (weekly / 5h)'),
             h('th', null, '執行時間')
           )
         )
@@ -863,7 +840,7 @@
                   h('td', null, tr.tps ? tr.tps.toFixed(1) : '—'),
                   h('td', null, `${fmtTok(tr.totalIn)} (${fmtTok(tr.cachedIn)})`),
                   h('td', null, fmtTok(tr.totalOut)),
-                  h('td', null, renderDeltaNode(tr.quotaDeltaPct, tr.quotaWeeklyDeltaPct)),
+                  h('td', null, renderDeltaCell(tr.quotaWeeklyDeltaPct, tr.quotaDeltaPct)),
                   h('td', null, tr.time || '—')
                 )
               )
@@ -882,7 +859,7 @@
             h('td', null, t && t.tps ? t.tps.toFixed(1) : '—'),
             h('td', null, t ? `${fmtTok(t.totalIn)} (${fmtTok(t.cachedIn)})` : '—'),
             h('td', null, t ? fmtTok(t.totalOut) : '—'),
-            h('td', null, renderDeltaNode(convDeltaTotal, q.convWeeklyTotalDeltaPct)),
+            h('td', null, renderDeltaCell(q.convWeeklyTotalDeltaPct, convDeltaTotal)),
             h('td', null, `${turns.length} 輪對話`)
           )
         )
