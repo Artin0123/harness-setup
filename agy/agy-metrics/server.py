@@ -17,6 +17,7 @@ import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 BASE_DIR = Path.home() / ".gemini" / "antigravity-cli"
@@ -24,6 +25,11 @@ PLUGIN_DATA_DIR = BASE_DIR / "plugin_data" / "agy-metrics"
 QUOTA_DB_PATH = PLUGIN_DATA_DIR / "agy_metrics_quota.db"
 CLOUDCODE_BASE = "https://daily-cloudcode-pa.googleapis.com"
 USER_AGENT = "antigravity/1.5.16"
+
+# Thresholds for anomaly detection & sanity clamping
+MAX_SINGLE_DELTA_FRACTION = 0.25
+MAX_SINGLE_DELTA_PCT = MAX_SINGLE_DELTA_FRACTION * 100.0  # 25.0%
+MAX_TURN_QUOTA_PCT = 100.0
 
 
 # ---------------------------------------------------------------------------
@@ -40,6 +46,8 @@ def read_varint(buf: bytes, i: int) -> tuple[int, int]:
         if not (b & 0x80):
             return val, i
         shift += 7
+        if shift >= 70:
+            raise ValueError("Malformed protobuf varint: shift exceeds 70 bits")
     raise ValueError("Truncated protobuf varint")
 
 
@@ -57,18 +65,28 @@ def parse_pb(buf: bytes) -> dict[int, list]:
             break
         fields.setdefault(fn, [])
         if wt_num == 0:
-            v, i = read_varint(buf, i)
+            try:
+                v, i = read_varint(buf, i)
+            except ValueError:
+                break
             fields[fn].append(v)
         elif wt_num == 2:
-            l, i = read_varint(buf, i)
-            if i + l > len(buf):
+            try:
+                l, i = read_varint(buf, i)
+            except ValueError:
+                break
+            if l < 0 or i + l > len(buf):
                 break
             fields[fn].append(buf[i : i + l])
             i += l
         elif wt_num == 5:
+            if i + 4 > len(buf):
+                break
             fields[fn].append(buf[i : i + 4])
             i += 4
         elif wt_num == 1:
+            if i + 8 > len(buf):
+                break
             fields[fn].append(buf[i : i + 8])
             i += 8
         else:
@@ -77,10 +95,21 @@ def parse_pb(buf: bytes) -> dict[int, list]:
 
 
 def parse_duration(m1: dict[int, list], field_num: int) -> float | None:
-    if field_num not in m1:
+    if not m1.get(field_num):
         return None
-    d = parse_pb(m1[field_num][0])
-    return d.get(1, [0])[0] + d.get(2, [0])[0] / 1e9
+    val = m1[field_num][0]
+    if not isinstance(val, (bytes, bytearray)):
+        return None
+    d = parse_pb(val)
+    secs = d.get(1, [0])[0] if isinstance(d.get(1, [0])[0], (int, float)) else 0
+    nanos = d.get(2, [0])[0] if isinstance(d.get(2, [0])[0], (int, float)) else 0
+    return secs + nanos / 1e9
+
+
+def _safe_str(val: Any) -> str:
+    if isinstance(val, (bytes, bytearray)):
+        return val.decode("utf-8", errors="ignore").strip()
+    return str(val).strip() if val is not None else ""
 
 
 def parse_gen_row(idx: int, data: bytes) -> dict | None:
@@ -107,11 +136,13 @@ def parse_gen_row(idx: int, data: bytes) -> dict | None:
     last_step_index = -1
     if 20 in m1:
         for kv_buf in m1[20]:
+            if not isinstance(kv_buf, (bytes, bytearray)):
+                continue
             kv = parse_pb(kv_buf)
-            key = kv.get(1, [b""])[0].decode("utf-8", errors="ignore")
+            key = _safe_str(kv.get(1, [b""])[0])
             if key == "last_step_index" and 2 in kv:
                 try:
-                    last_step_index = int(kv[2][0].decode("utf-8", errors="ignore"))
+                    last_step_index = int(_safe_str(kv[2][0]))
                 except ValueError:
                     pass
                 break
@@ -124,9 +155,9 @@ def parse_gen_row(idx: int, data: bytes) -> dict | None:
 
     model_name = ""
     if 21 in m1 and m1[21]:
-        model_name = m1[21][0].decode("utf-8", errors="ignore").strip()
+        model_name = _safe_str(m1[21][0])
     elif 19 in m1 and m1[19]:
-        model_name = m1[19][0].decode("utf-8", errors="ignore").strip()
+        model_name = _safe_str(m1[19][0])
 
     return {
         "idx": idx,
@@ -151,7 +182,10 @@ def parse_step_time(meta_blob: bytes | None) -> str:
         ts = parse_pb(meta[1][0])
         sec = ts.get(1, [None])[0]
         if isinstance(sec, int) and sec > 1_000_000_000:
-            return datetime.fromtimestamp(sec).strftime("%m/%d %H:%M")
+            try:
+                return datetime.fromtimestamp(sec).strftime("%m/%d %H:%M")
+            except (OSError, OverflowError, ValueError):
+                return "—"
     return "—"
 
 
@@ -224,7 +258,7 @@ _CONV_CACHE: dict[str, tuple[int, int, dict]] = {}
 
 
 def is_valid_cid(cid: str) -> bool:
-    return bool(cid) and all(c.isalnum() or c in "-_" for c in cid)
+    return bool(cid) and len(cid) <= 64 and all(c.isalnum() or c in "-_" for c in cid)
 
 
 def inspect_conversation(cid: str) -> dict | None:
@@ -307,15 +341,18 @@ def recent_conversation_ids(limit: int = 10) -> list[str]:
     sum_db = BASE_DIR / "conversation_summaries.db"
     if not sum_db.is_file():
         return []
-    conn = sqlite3.connect(f"file:{sum_db}?mode=ro", uri=True, timeout=1.0)
     try:
-        rows = conn.execute(
-            "SELECT conversation_id FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-    finally:
-        conn.close()
-    return [cid for (cid,) in rows if (BASE_DIR / "conversations" / f"{cid}.db").is_file()]
+        conn = sqlite3.connect(f"file:{sum_db}?mode=ro", uri=True, timeout=1.0)
+        try:
+            rows = conn.execute(
+                "SELECT conversation_id FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [cid for (cid,) in rows if (BASE_DIR / "conversations" / f"{cid}.db").is_file()]
+    except Exception:
+        return []
 
 
 def snapshot_signature() -> tuple:
@@ -324,16 +361,21 @@ def snapshot_signature() -> tuple:
     count = 0
     newest_cid = ""
     if conv_dir.is_dir():
-        for p in conv_dir.iterdir():
-            if p.suffix in (".db", ".db-wal"):
-                count += 1
-                try:
-                    ns = p.stat().st_mtime_ns
-                    if ns > newest:
-                        newest = ns
-                        newest_cid = p.name.split(".")[0]
-                except OSError:
-                    pass
+        try:
+            with os.scandir(conv_dir) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name.endswith(".db") or name.endswith(".db-wal"):
+                        count += 1
+                        try:
+                            ns = entry.stat().st_mtime_ns
+                            if ns > newest:
+                                newest = ns
+                                newest_cid = name.split(".", 1)[0]
+                        except OSError:
+                            pass
+        except OSError:
+            pass
     sum_db = BASE_DIR / "conversation_summaries.db"
     sum_ns = 0
     if sum_db.is_file():
@@ -433,11 +475,12 @@ def _parse_cli_log_cached(log_file: Path) -> tuple[dict[str, str], str]:
         if _LOGOUT_MARKER in line:
             cur_email = ""
             continue
-        m_auth = _AUTH_EMAIL_RE.search(line)
-        if m_auth:
-            cur_email = m_auth.group(1).strip().rstrip(".")
-            continue
-        if cur_email:
+        if "authenticated successfully as" in line:
+            m_auth = _AUTH_EMAIL_RE.search(line)
+            if m_auth:
+                cur_email = m_auth.group(1).strip().rstrip(".")
+                continue
+        if cur_email and "cascade_id:" in line:
             m_cid = _SEND_CID_RE.search(line)
             if m_cid:
                 conv_emails[m_cid.group(1).lower()] = cur_email
@@ -538,10 +581,11 @@ def read_oauth_token(
 
 def find_agy_executable() -> str | None:
     if os.name == "nt":
-        candidates = [
-            Path(os.environ.get("LOCALAPPDATA", "")) / "agy" / "bin" / "agy.exe",
-            Path.home() / ".gemini" / "bin" / "agy.exe",
-        ]
+        candidates = []
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            candidates.append(Path(local_app) / "agy" / "bin" / "agy.exe")
+        candidates.append(Path.home() / ".gemini" / "bin" / "agy.exe")
         for p in candidates:
             if p.is_file():
                 return str(p)
@@ -780,17 +824,63 @@ class QuotaTracker:
         fam = self._post_v1("/v1internal:fetchAvailableModels", token, {})
         models_map = fam.get("models") or {}
 
-        gemini_qi = None
-        third_party_qi = None
-        for mid, minfo in models_map.items():
+        # Collect and sort all valid Gemini & 3P candidates deterministically to avoid
+        # non-deterministic Protobuf Map serialization order jumping between models.
+        now_ts = time.time()
+        gemini_cands: list[tuple[str, dict]] = []
+        third_party_cands: list[tuple[str, dict]] = []
+
+        for mid, minfo in sorted(models_map.items()):
             qi = minfo.get("quotaInfo")
             if not qi or "remainingFraction" not in qi:
                 continue
             low = mid.lower()
-            if low.startswith("gemini-") and gemini_qi is None:
-                gemini_qi = qi
-            elif (low.startswith("claude-") or low.startswith("gpt-")) and third_party_qi is None:
-                third_party_qi = qi
+            if low.startswith("gemini-"):
+                gemini_cands.append((mid, qi))
+            elif low.startswith("claude-") or low.startswith("gpt-"):
+                third_party_cands.append((mid, qi))
+
+        def _sort_gemini_key(item: tuple[str, dict]) -> tuple:
+            mid, qi = item
+            low = mid.lower()
+            rt_str = qi.get("resetTime") or ""
+            rt_ts = _parse_iso_ts(rt_str)
+            # Priority 1: Has a valid 5-hour rolling reset time (within past 5 min to next 7 hours)
+            is_5h_window = (now_ts - 300 <= rt_ts <= now_ts + 7 * 3600)
+            # Priority 2: Standard non-tiered model preferred for 5h rolling bucket
+            is_untiered = ("-tiered" not in low)
+            return (
+                0 if is_5h_window else 1,
+                0 if is_untiered else 1,
+                low,
+            )
+
+        gemini_qi = None
+        if gemini_cands:
+            gemini_cands.sort(key=_sort_gemini_key)
+            gemini_qi = gemini_cands[0][1]
+
+        def _sort_3p_key(item: tuple[str, dict]) -> tuple:
+            mid, qi = item
+            low = mid.lower()
+            rt_str = qi.get("resetTime") or ""
+            rt_ts = _parse_iso_ts(rt_str)
+            is_5h_window = (now_ts - 300 <= rt_ts <= now_ts + 7 * 3600)
+            is_untiered = ("-tiered" not in low)
+            is_sonnet = ("sonnet" in low)
+            is_high = ("high" in low)
+            return (
+                0 if is_5h_window else 1,
+                0 if is_untiered else 1,
+                0 if is_sonnet else 1,
+                0 if is_high else 1,
+                low,
+            )
+
+        third_party_qi = None
+        if third_party_cands:
+            third_party_cands.sort(key=_sort_3p_key)
+            third_party_qi = third_party_cands[0][1]
 
         if gemini_qi is not None:
             buckets["gemini-5h"] = {
@@ -886,6 +976,7 @@ class QuotaTracker:
                 self._last_email = curr_email
             if account_switched:
                 # Reset all bucket baselines on account switch to avoid bogus cross-account deltas
+                self._conv_watermarks.clear()
                 self._bucket_acc = {
                     bkey: {
                         "fraction": binfo["remainingFraction"],
@@ -923,8 +1014,10 @@ class QuotaTracker:
                 prev_frac = acc["fraction"]
                 prev_reset = acc["resetTime"]
 
-                # Detect quota window reset or upward jump -> reset baseline without recording bogus delta
-                if prev_frac is None or curr_frac > prev_frac + 1e-6 or (prev_reset and curr_reset and prev_reset != curr_reset and curr_frac >= prev_frac):
+                # Detect quota window reset, upward jump, or resetTime change -> reset baseline without recording bogus delta
+                reset_time_changed = bool(prev_reset and curr_reset and prev_reset != curr_reset)
+                upward_jump = bool(prev_frac is not None and curr_frac > prev_frac + 1e-6)
+                if prev_frac is None or upward_jump or reset_time_changed:
                     acc["fraction"] = curr_frac
                     acc["resetTime"] = curr_reset
                     acc["acc_reqs"] = 0
@@ -934,6 +1027,17 @@ class QuotaTracker:
                     continue
 
                 delta_frac = prev_frac - curr_frac
+                # Anomaly safeguard: a single polling delta on a 5h quota cannot legitimately drop > 25% (0.25).
+                # If an external burst or quota glitch occurs, treat as baseline update without recording bogus delta.
+                if delta_frac > MAX_SINGLE_DELTA_FRACTION:
+                    acc["fraction"] = curr_frac
+                    acc["resetTime"] = curr_reset
+                    acc["acc_reqs"] = 0
+                    acc["acc_uncached"] = 0
+                    acc["acc_cached"] = 0
+                    acc["acc_out"] = 0
+                    continue
+
                 if delta_frac > 1e-7 and acc["acc_reqs"] > 0:
                     new_rows.append((
                         ts_now,
@@ -990,10 +1094,10 @@ class QuotaTracker:
                 """
                 SELECT bucket_key, req_count, delta_fraction
                 FROM quota_deltas
-                WHERE conversation_id = ?
+                WHERE conversation_id = ? AND delta_fraction <= ?
                 ORDER BY ts DESC
                 """,
-                (cid,),
+                (cid, MAX_SINGLE_DELTA_FRACTION),
             ).fetchall()
         finally:
             conn.close()
@@ -1008,9 +1112,9 @@ class QuotaTracker:
 
     def _filter_5h_deltas(self, conv_deltas: list[dict], active_bucket: str | None) -> tuple[list[dict], float | None]:
         if active_bucket:
-            deltas_5h = [d for d in conv_deltas if d.get("bucketKey") == active_bucket]
+            deltas_5h = [d for d in conv_deltas if d.get("bucketKey") == active_bucket and d.get("deltaPct", 0) <= MAX_SINGLE_DELTA_PCT]
         else:
-            deltas_5h = [d for d in conv_deltas if str(d.get("bucketKey", "")).endswith("-5h")]
+            deltas_5h = [d for d in conv_deltas if str(d.get("bucketKey", "")).endswith("-5h") and d.get("deltaPct", 0) <= MAX_SINGLE_DELTA_PCT]
         total_pct = round(sum(d["deltaPct"] for d in deltas_5h), 4) if deltas_5h else None
         return deltas_5h, total_pct
 
@@ -1072,9 +1176,13 @@ def attach_turn_quotas(metrics: dict | None, conv_deltas: list[dict]) -> dict | 
     for turn in metrics["turns"]:
         s_req = turn.get("startReq", 0)
         e_req = turn.get("endReq", 0)
-        matched = [d["deltaPct"] for d in conv_deltas if s_req and e_req and s_req <= d.get("reqCount", 0) <= e_req]
+        matched = [
+            d["deltaPct"] for d in conv_deltas
+            if s_req and e_req and s_req <= d.get("reqCount", 0) <= e_req and d.get("deltaPct", 0) <= MAX_SINGLE_DELTA_PCT
+        ]
         if matched:
-            turns_out.append({**turn, "quotaDeltaPct": round(sum(matched), 4)})
+            sum_pct = round(sum(matched), 4)
+            turns_out.append({**turn, "quotaDeltaPct": min(MAX_TURN_QUOTA_PCT, sum_pct)})
         else:
             turns_out.append(turn)
     return {**metrics, "turns": turns_out}
@@ -1124,9 +1232,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         if body:
             self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Connection", "close")
+        self.end_headers()
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -1185,12 +1302,14 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--lan", action="store_true", help="Bind to 0.0.0.0 for LAN access")
     parser.add_argument("--port", type=int, default=47891)
+    parser.add_argument("--no-watch-exit", action="store_true", help="Do not exit when agy stops running")
     args = parser.parse_args()
     host = "0.0.0.0" if args.lan else args.host
     start_quota_watcher()
     server = ThreadingHTTPServer((host, args.port), Handler)
     server.daemon_threads = True
-    threading.Thread(target=watch_agy_exit, args=(server,), daemon=True).start()
+    if not args.no_watch_exit:
+        threading.Thread(target=watch_agy_exit, args=(server,), daemon=True).start()
     print(f"[agy-metrics] listening on http://{host}:{args.port}", flush=True)
     server.serve_forever()
 

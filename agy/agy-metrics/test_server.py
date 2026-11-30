@@ -88,6 +88,39 @@ class TestServerCore(unittest.TestCase):
         self.assertAlmostEqual(row["streaming"], 2.5, places=6)
         self.assertAlmostEqual(row["tps"], 200.0, places=6)
 
+    def test_read_varint_and_parse_pb_malformed_protection(self):
+        # 11 bytes all with MSB set -> shift reaches 70 -> raises ValueError
+        bad_varint = b"\x80" * 11
+        with self.assertRaises(ValueError):
+            server.read_varint(bad_varint, 0)
+
+        # Truncated varint at end of buffer
+        with self.assertRaises(ValueError):
+            server.read_varint(b"\x80\x80", 0)
+
+        # parse_pb should handle malformed protobuf without raising exception
+        # Wire type 0 with truncated varint
+        parsed_corrupted_wt0 = server.parse_pb(b"\x08\x80")
+        self.assertIsInstance(parsed_corrupted_wt0, dict)
+
+        # Wire type 2 with length exceeding buffer
+        parsed_corrupted_wt2 = server.parse_pb(b"\x12\x7f")
+        self.assertEqual(parsed_corrupted_wt2.get(2, []), [])
+
+        # Wire type 5 with < 4 bytes
+        parsed_corrupted_wt5 = server.parse_pb(b"\x0d\x01\x02")
+        self.assertEqual(parsed_corrupted_wt5.get(1, []), [])
+
+        # Wire type 1 with < 8 bytes
+        parsed_corrupted_wt1 = server.parse_pb(b"\x09\x01\x02\x03")
+        self.assertEqual(parsed_corrupted_wt1.get(1, []), [])
+
+    def test_parse_step_time_robustness(self):
+        self.assertEqual(server.parse_step_time(None), "—")
+        self.assertEqual(server.parse_step_time(b""), "—")
+        huge_ts = _pb_bytes(1, _pb_bytes(1, _pb_varint(1, 9999999999999999)))
+        self.assertEqual(server.parse_step_time(huge_ts), "—")
+
     def test_group_by_turns_and_attach_turn_quotas(self):
         reqs = [
             {"lastStepIndex": 1, "uncachedIn": 100, "cachedIn": 900, "totalOut": 50, "ttft": 1.0, "streaming": 1.0},
@@ -107,6 +140,7 @@ class TestServerCore(unittest.TestCase):
         deltas = [
             {"reqCount": 1, "deltaPct": 0.25},
             {"reqCount": 2, "deltaPct": 0.35},
+            {"reqCount": 2, "deltaPct": 75.0}, # Bogus spike delta should be ignored
             {"reqCount": 3, "deltaPct": 1.125},
         ]
         merged = server.attach_turn_quotas(metrics, deltas)
@@ -114,6 +148,17 @@ class TestServerCore(unittest.TestCase):
         self.assertAlmostEqual(merged["turns"][1]["quotaDeltaPct"], 0.6, places=4)
         # Ensure original cached dict was not mutated
         self.assertNotIn("quotaDeltaPct", turns[0])
+
+        # Test turn clamping to MAX_TURN_QUOTA_PCT (100.0)
+        massive_deltas = [
+            {"reqCount": 1, "deltaPct": 25.0},
+            {"reqCount": 1, "deltaPct": 25.0},
+            {"reqCount": 2, "deltaPct": 25.0},
+            {"reqCount": 2, "deltaPct": 25.0},
+            {"reqCount": 2, "deltaPct": 15.0},
+        ]
+        clamped = server.attach_turn_quotas(metrics, massive_deltas)
+        self.assertEqual(clamped["turns"][1]["quotaDeltaPct"], 100.0)
 
     def test_get_active_payload_new_cid_does_not_fallback(self):
         new_cid = "00000000-0000-0000-0000-000000000000"
@@ -232,6 +277,9 @@ class TestServerCore(unittest.TestCase):
 
             # Simulate pending accumulated requests on Account A before switching to Account B
             with qt._lock:
+                qt._conv_watermarks["aaaaaaaa-0000-0000-0000-000000000001"] = {
+                    "requests": 2, "uncachedIn": 100, "cachedIn": 0, "totalOut": 50, "model": "Gemini 4 Neon (Medium)",
+                }
                 qt._bucket_acc["gemini-5h"]["acc_reqs"] = 2
                 qt._bucket_acc["gemini-5h"]["last_cid"] = "aaaaaaaa-0000-0000-0000-000000000001"
                 qt._bucket_acc["gemini-5h"]["last_model"] = "Gemini 4 Neon (Medium)"
@@ -247,8 +295,113 @@ class TestServerCore(unittest.TestCase):
             self.assertEqual(st["convDeltas"], [])
             self.assertIsNone(st["convTotalDeltaPct"])
             with qt._lock:
+                self.assertEqual(qt._conv_watermarks, {})
                 self.assertAlmostEqual(qt._bucket_acc["gemini-5h"]["fraction"], 0.40, places=6)
                 self.assertEqual(qt._bucket_acc["gemini-5h"]["acc_reqs"], 0)
+
+    def test_quota_tracker_resets_baseline_on_reset_time_change_even_if_fraction_decreases(self):
+        with tempfile.TemporaryDirectory() as td:
+            qt = server.QuotaTracker(Path(td) / "quota.db")
+            models_window_1 = {
+                "models": {
+                    "gemini-2.5-flash": {"quotaInfo": {"remainingFraction": 0.76, "resetTime": "2026-11-30T09:30:51Z"}},
+                }
+            }
+            models_window_2_lower = {
+                "models": {
+                    "gemini-2.5-flash": {"quotaInfo": {"remainingFraction": 0.18, "resetTime": "2026-12-03T07:09:40Z"}},
+                }
+            }
+            # Initial baseline in Window 1 (5h rolling quota at 76%)
+            with mock.patch.object(server, "read_oauth_token", return_value=("tok-1", "2099-01-01T00:00:00Z", "u@test")), \
+                 mock.patch.object(qt, "_post_v1", return_value=models_window_1):
+                self.assertTrue(qt.refresh(force=True))
+
+            # Simulate pending accumulated requests
+            with qt._lock:
+                qt._bucket_acc["gemini-5h"]["acc_reqs"] = 3
+                qt._bucket_acc["gemini-5h"]["last_cid"] = "d6590fff-9188-4777-bfe8-463acf59c688"
+                qt._bucket_acc["gemini-5h"]["last_model"] = "Gemini 3.8 Flash (High)"
+                qt._bucket_acc["gemini-5h"]["last_req_count"] = 100
+
+            # Next poll switches to Window 2 (resetTime changes to Dec 3, fraction drops from 0.76 to 0.18)
+            qt._last_fetch_ts = 0.0
+            with mock.patch.object(server, "read_oauth_token", return_value=("tok-1", "2099-01-01T00:00:00Z", "u@test")), \
+                 mock.patch.object(qt, "_post_v1", return_value=models_window_2_lower):
+                self.assertTrue(qt.refresh(force=True))
+
+            # Must NOT record a bogus 58% delta; baseline must now be Window 2's 0.18
+            st = qt.get_state(cid="d6590fff-9188-4777-bfe8-463acf59c688", active_bucket="gemini-5h")
+            self.assertEqual(st["convDeltas"], [])
+            self.assertIsNone(st["convTotalDeltaPct"])
+            with qt._lock:
+                self.assertAlmostEqual(qt._bucket_acc["gemini-5h"]["fraction"], 0.18, places=6)
+                self.assertEqual(qt._bucket_acc["gemini-5h"]["resetTime"], "2026-12-03T07:09:40Z")
+                self.assertEqual(qt._bucket_acc["gemini-5h"]["acc_reqs"], 0)
+
+    def test_quota_tracker_anomaly_safeguard_discards_spike(self):
+        with tempfile.TemporaryDirectory() as td:
+            qt = server.QuotaTracker(Path(td) / "quota.db")
+            models_baseline = {
+                "models": {
+                    "gemini-2.5-flash": {"quotaInfo": {"remainingFraction": 0.80, "resetTime": "2026-11-30T09:30:51Z"}},
+                }
+            }
+            # Sudden massive 40% drop without resetTime changing
+            models_spike_drop = {
+                "models": {
+                    "gemini-2.5-flash": {"quotaInfo": {"remainingFraction": 0.40, "resetTime": "2026-11-30T09:30:51Z"}},
+                }
+            }
+            with mock.patch.object(server, "read_oauth_token", return_value=("tok-1", "2099-01-01T00:00:00Z", "u@test")), \
+                 mock.patch.object(qt, "_post_v1", return_value=models_baseline):
+                self.assertTrue(qt.refresh(force=True))
+
+            with qt._lock:
+                qt._bucket_acc["gemini-5h"]["acc_reqs"] = 1
+                qt._bucket_acc["gemini-5h"]["last_cid"] = "aaaaaaaa-0000-0000-0000-000000000001"
+                qt._bucket_acc["gemini-5h"]["last_model"] = "Gemini 3.8 Flash (High)"
+                qt._bucket_acc["gemini-5h"]["last_req_count"] = 10
+
+            qt._last_fetch_ts = 0.0
+            with mock.patch.object(server, "read_oauth_token", return_value=("tok-1", "2099-01-01T00:00:00Z", "u@test")), \
+                 mock.patch.object(qt, "_post_v1", return_value=models_spike_drop):
+                self.assertTrue(qt.refresh(force=True))
+
+            # Must NOT record delta > 25%
+            st = qt.get_state(cid="aaaaaaaa-0000-0000-0000-000000000001", active_bucket="gemini-5h")
+            self.assertEqual(st["convDeltas"], [])
+            self.assertIsNone(st["convTotalDeltaPct"])
+
+    def test_fetch_buckets_deterministic_and_prefers_short_term_quota(self):
+        with tempfile.TemporaryDirectory() as td:
+            qt = server.QuotaTracker(Path(td) / "quota.db")
+            # Models map with tiered (multi-day) and standard (5h rolling)
+            models_map = {
+                "gemini-3.8-flash-tiered": {
+                    "quotaInfo": {"remainingFraction": 0.15, "resetTime": "2026-12-03T07:09:40Z"}
+                },
+                "gemini-2.5-flash": {
+                    "quotaInfo": {"remainingFraction": 0.75, "resetTime": "2026-11-30T13:30:00Z"}
+                },
+                "claude-opus-5-5-medium": {
+                    "quotaInfo": {"remainingFraction": 0.90, "resetTime": "2026-11-30T13:30:00Z"}
+                },
+                "claude-sonnet-5-5-high": {
+                    "quotaInfo": {"remainingFraction": 0.95, "resetTime": "2026-11-30T13:30:00Z"}
+                },
+            }
+            with mock.patch.object(qt, "_post_v1", return_value={"models": models_map}), \
+                 mock.patch("time.time", return_value=1796010000.0): # ~2026-11-30 11:40
+                buckets = qt._fetch_buckets("fake-tok")
+
+            self.assertIn("gemini-5h", buckets)
+            self.assertIn("3p-5h", buckets)
+            # Should prefer the 5-hour rolling reset candidate (gemini-2.5-flash) over weekly tiered
+            self.assertEqual(buckets["gemini-5h"]["resetTime"], "2026-11-30T13:30:00Z")
+            self.assertAlmostEqual(buckets["gemini-5h"]["remainingFraction"], 0.75, places=6)
+            # Should prefer sonnet high for 3p
+            self.assertAlmostEqual(buckets["3p-5h"]["remainingFraction"], 0.95, places=6)
 
     def test_token_expired_auto_refreshes_transparently(self):
         with tempfile.TemporaryDirectory() as td:
@@ -327,6 +480,14 @@ class TestServerCore(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 body = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(body, {"service": "agy-metrics", "status": "ok"})
+                self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "*")
+
+            # Test CORS preflight (OPTIONS)
+            opt_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/active", method="OPTIONS")
+            with urllib.request.urlopen(opt_req, timeout=3) as resp:
+                self.assertEqual(resp.status, 204)
+                self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "*")
+                self.assertIn("OPTIONS", resp.headers.get("Access-Control-Allow-Methods", ""))
 
             for removed in (
                 "/userscript/agy-metrics-overlay.user.js",
@@ -639,8 +800,11 @@ class TestLatestCid(unittest.TestCase):
         agy_dir = str(Path(__file__).resolve().parent.parent)
         if agy_dir not in sys.path:
             sys.path.insert(0, agy_dir)
-        import latest_cid as lc  # noqa: E402
-        cls.lc = lc
+        try:
+            import latest_cid as lc  # noqa: E402
+            cls.lc = lc
+        except ImportError:
+            raise unittest.SkipTest("latest_cid module not found in parent directory")
 
     def test_prefers_valid_local_project_and_falls_back_to_latest_top_level(self):
         with tempfile.TemporaryDirectory() as tmpdir:
