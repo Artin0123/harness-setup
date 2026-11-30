@@ -137,24 +137,6 @@
     return `${Math.floor(s / 86400)} 天 ${Math.floor((s % 86400) / 3600)} 時前`;
   };
 
-  const fmtResetTime = (isoStr) => {
-    if (!isoStr) return '';
-    try {
-      const d = new Date(isoStr);
-      if (isNaN(d.getTime())) return '';
-      const now = new Date();
-      const isSameDay = d.toDateString() === now.toDateString();
-      const pad = (n) => String(n).padStart(2, '0');
-      const timeStr = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-      if (isSameDay) return `${timeStr} 重置`;
-      return `${d.getMonth() + 1}/${d.getDate()} ${timeStr} 重置`;
-    } catch {
-      return '';
-    }
-  };
-
-  const quotaPctClass = (pct) => (pct <= 20 ? 'bad' : pct <= 40 ? 'warn' : 'ok');
-
   // Razor-thin scrollbar style for the model+plugin horizontal scroll container
   if (!document.getElementById(SCROLL_STYLE_ID)) {
     const scStyle = document.createElement('style');
@@ -322,6 +304,26 @@
     col:nth-child(5) { width: 11%; }
     col:nth-child(6) { width: 18%; }
     col:nth-child(7) { width: 16%; }
+
+    .delta-stack {
+      display: inline-flex;
+      flex-direction: column;
+      gap: 1px;
+      line-height: 1.25;
+      vertical-align: middle;
+    }
+    .delta-line-5h {
+      color: #f5b942;
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .delta-line-wk {
+      color: #b794f4;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
 
     .host-box {
       background: #171a23;
@@ -779,9 +781,7 @@
     const convId = lastData.conversation?.id || '';
     const accountEmail = lastData.accountEmail || '';
     const displayErr = q.error || '';
-    const activeQ = q.activeQuota;
-    const weeklyQ = q.weeklyQuota;
-    const renderKey = `${convId}|${m?.mtimeMs || 0}|${t?.requests || 0}|${l?.model || ''}|${accountEmail}|${l?.contextTokens ?? ''}|${l?.maxContextTokens ?? ''}|${q.convTotalDeltaPct ?? ''}|${q.convWeeklyTotalDeltaPct ?? ''}|${activeQ?.remainingPct ?? ''}|${weeklyQ?.remainingPct ?? ''}|${displayErr}`;
+    const renderKey = `${convId}|${m?.mtimeMs || 0}|${t?.requests || 0}|${l?.model || ''}|${accountEmail}|${l?.contextTokens ?? ''}|${l?.maxContextTokens ?? ''}|${q.convTotalDeltaPct ?? ''}|${q.convWeeklyTotalDeltaPct ?? ''}|${displayErr}`;
     if (renderKey === lastRenderKey) return;
     lastRenderKey = renderKey;
     lastHostPromptKey = '';
@@ -805,39 +805,34 @@
       : '—';
     const maxCtxText = l && l.maxContextTokens ? fmtTok(l.maxContextTokens) : '—';
 
-    const r5hHint = fmtResetTime(activeQ?.resetTime);
-    const rWkHint = fmtResetTime(weeklyQ?.resetTime);
-
-    const quota5hNode = activeQ && activeQ.remainingPct != null
-      ? h('span', { className: quotaPctClass(activeQ.remainingPct) }, `${activeQ.remainingPct.toFixed(1)}%${r5hHint ? ` (${r5hHint})` : ''}`)
-      : '—';
-    const quota5hTitle = activeQ && activeQ.remainingPct != null
-      ? `5 小時滾動額度剩餘 ${activeQ.remainingPct.toFixed(2)}%${r5hHint ? `（預計 ${r5hHint}）` : ''}`
-      : '';
-
-    const quotaWkNode = weeklyQ && weeklyQ.remainingPct != null
-      ? h('span', { className: quotaPctClass(weeklyQ.remainingPct) }, `${weeklyQ.remainingPct.toFixed(1)}%${rWkHint ? ` (${rWkHint})` : ''}`)
-      : '—';
-    const quotaWkTitle = weeklyQ && weeklyQ.remainingPct != null
-      ? `週額度剩餘 ${weeklyQ.remainingPct.toFixed(2)}%${rWkHint ? `（預計 ${rWkHint}）` : ''}`
-      : '';
-
     children.push(
       h('div', { className: 'summary-wrap' },
         h('div', { className: 'sub-card' },
           kvRow('模型名稱', modelText, { title: l?.model || '' }),
           kvRow('已用上下文', usedCtxNode),
-          kvRow('上下文上限', maxCtxText),
-          kvRow('快取命中率', `${cachePct.toFixed(1)}%`)
+          kvRow('上下文上限', maxCtxText)
         ),
         h('div', { className: 'sub-card' },
           kvRow('帳號', accountText, { title: accountEmail }),
           kvRow('上次請求', fmtAge(lastMtimeMs), { id: 'agy-last-age' }),
-          kvRow('5h 額度剩餘', quota5hNode, { title: quota5hTitle }),
-          kvRow('週額度剩餘', quotaWkNode, { title: quotaWkTitle })
+          kvRow('快取命中率', `${cachePct.toFixed(1)}%`)
         )
       )
     );
+
+    const renderDeltaNode = (d5h, dWk) => {
+      const has5h = d5h != null;
+      const hasWk = dWk != null;
+      if (!has5h && !hasWk) return '—';
+      const lines = [];
+      if (has5h) {
+        lines.push(h('span', { className: 'delta-line-5h' }, `5h: ${d5h.toFixed(3)}%`));
+      }
+      if (hasWk) {
+        lines.push(h('span', { className: 'delta-line-wk' }, `週: ${dWk.toFixed(3)}%`));
+      }
+      return h('div', { className: 'delta-stack' }, ...lines);
+    };
 
     const tableHead = h('div', { className: 'table-head' },
       h('table', null,
@@ -849,7 +844,7 @@
             h('th', null, 'TPS'),
             h('th', null, '輸入 (已快取)'),
             h('th', null, '輸出'),
-            h('th', { title: '單輪請求消耗之額度百分比（懸停可查看 5h 與週額度）' }, '額度扣減'),
+            h('th', null, '額度扣減 (5h / 週)'),
             h('th', null, '執行時間')
           )
         )
@@ -861,43 +856,21 @@
         makeColgroup(),
         h('tbody', null,
           turns.length
-            ? turns.map((tr) => {
-                const has5h = tr.quotaDeltaPct != null;
-                const hasWk = tr.quotaWeeklyDeltaPct != null;
-                const deltaTxt = has5h
-                  ? `${tr.quotaDeltaPct.toFixed(3)}%`
-                  : (hasWk ? `${tr.quotaWeeklyDeltaPct.toFixed(3)}% (週)` : '—');
-                const deltaTooltip = [
-                  has5h ? `5h 消耗: ${tr.quotaDeltaPct.toFixed(3)}%` : null,
-                  hasWk ? `週額度消耗: ${tr.quotaWeeklyDeltaPct.toFixed(3)}%` : null,
-                ].filter(Boolean).join(' | ');
-                return h('tr', null,
+            ? turns.map((tr) =>
+                h('tr', null,
                   h('td', null, String(tr.requestCount)),
                   h('td', null, fmtSec(tr.durSum)),
                   h('td', null, tr.tps ? tr.tps.toFixed(1) : '—'),
                   h('td', null, `${fmtTok(tr.totalIn)} (${fmtTok(tr.cachedIn)})`),
                   h('td', null, fmtTok(tr.totalOut)),
-                  h('td', {
-                    className: (has5h || hasWk) ? 'warn' : '',
-                    title: deltaTooltip || undefined,
-                  }, deltaTxt),
+                  h('td', null, renderDeltaNode(tr.quotaDeltaPct, tr.quotaWeeklyDeltaPct)),
                   h('td', null, tr.time || '—')
-                );
-              })
+                )
+              )
             : [h('tr', null, h('td', { colspan: '7' }, '尚無請求紀錄'))]
         )
       )
     );
-
-    const has5hTotal = convDeltaTotal != null;
-    const hasWkTotal = q.convWeeklyTotalDeltaPct != null;
-    const footDeltaTxt = has5hTotal
-      ? `${convDeltaTotal.toFixed(3)}%`
-      : (hasWkTotal ? `${q.convWeeklyTotalDeltaPct.toFixed(3)}% (週)` : '—');
-    const footDeltaTooltip = [
-      has5hTotal ? `5h 總消耗: ${convDeltaTotal.toFixed(3)}%` : null,
-      hasWkTotal ? `週額度總消耗: ${q.convWeeklyTotalDeltaPct.toFixed(3)}%` : null,
-    ].filter(Boolean).join(' | ');
 
     const tableFoot = h('div', { className: 'table-foot' },
       h('table', null,
@@ -909,10 +882,7 @@
             h('td', null, t && t.tps ? t.tps.toFixed(1) : '—'),
             h('td', null, t ? `${fmtTok(t.totalIn)} (${fmtTok(t.cachedIn)})` : '—'),
             h('td', null, t ? fmtTok(t.totalOut) : '—'),
-            h('td', {
-              className: (has5hTotal || hasWkTotal) ? 'warn' : '',
-              title: footDeltaTooltip || undefined,
-            }, footDeltaTxt),
+            h('td', null, renderDeltaNode(convDeltaTotal, q.convWeeklyTotalDeltaPct)),
             h('td', null, `${turns.length} 輪對話`)
           )
         )

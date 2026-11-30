@@ -888,9 +888,8 @@ class QuotaTracker:
             return ls_res
 
         buckets: dict[str, dict] = dict(ls_res) if ls_res else {}
-        last_http_err: urllib.error.HTTPError | None = None
 
-        # 2. Fetch /v1internal:retrieveUserQuotaSummary (Google Cloud Code)
+        # 2. Query Google Cloud Code retrieveUserQuotaSummary
         try:
             summary = self._post_v1("/v1internal:retrieveUserQuotaSummary", token, {})
             for g in summary.get("groups", []):
@@ -912,59 +911,11 @@ class QuotaTracker:
                         elif w == "weekly" and "3p-weekly" not in buckets:
                             buckets["3p-weekly"] = {"bucketId": "3p-weekly", "remainingFraction": float(frac), "resetTime": rt, "window": "weekly"}
         except urllib.error.HTTPError as he:
-            last_http_err = he
-            if he.code == 401:
+            if he.code == 401 or not buckets:
                 raise
         except Exception:
-            pass
-
-        # 3. Fallback for Gemini weekly/5h or Claude models via fetchAvailableModels if still missing
-        if "gemini-5h" not in buckets or "gemini-weekly" not in buckets or "3p-5h" not in buckets:
-            try:
-                fam = self._post_v1("/v1internal:fetchAvailableModels", token, {})
-                now_ts = time.time()
-                gemini_cands = []
-                claude_cands = []
-                for mid, minfo in sorted((fam.get("models") or {}).items()):
-                    qi = minfo.get("quotaInfo") or {}
-                    frac = qi.get("remainingFraction")
-                    if frac is None:
-                        continue
-                    low = mid.lower()
-                    rt = qi.get("resetTime") or ""
-                    if low.startswith("gemini-"):
-                        gemini_cands.append((mid, float(frac), rt))
-                    elif any(k in low for k in ("claude", "gpt", "3p")):
-                        claude_cands.append((mid, float(frac), rt))
-
-                def _cand_sort_key(cand: tuple[str, float, str]) -> tuple:
-                    mid, _, rt = cand
-                    low = mid.lower()
-                    rt_ts = _parse_iso_ts(rt)
-                    is_5h = (now_ts - 300 <= rt_ts <= now_ts + 7 * 3600)
-                    is_untiered = ("-tiered" not in low)
-                    return (0 if is_5h else 1, 0 if is_untiered else 1, low)
-
-                if gemini_cands:
-                    gemini_cands.sort(key=_cand_sort_key)
-                    best_m, best_f, best_rt = gemini_cands[0]
-                    if "gemini-5h" not in buckets:
-                        buckets["gemini-5h"] = {"bucketId": "gemini-5h", "remainingFraction": best_f, "resetTime": best_rt, "window": "5h"}
-                    if "gemini-weekly" not in buckets:
-                        buckets["gemini-weekly"] = {"bucketId": "gemini-weekly", "remainingFraction": best_f, "resetTime": best_rt, "window": "weekly"}
-
-                if claude_cands and "3p-5h" not in buckets:
-                    claude_cands.sort(key=_cand_sort_key)
-                    best_m, best_f, best_rt = claude_cands[0]
-                    buckets["3p-5h"] = {"bucketId": "3p-5h", "remainingFraction": best_f, "resetTime": best_rt, "window": "5h"}
-                    if "3p-weekly" not in buckets:
-                        buckets["3p-weekly"] = {"bucketId": "3p-weekly", "remainingFraction": best_f, "resetTime": best_rt, "window": "weekly"}
-            except urllib.error.HTTPError as he:
-                if not buckets:
-                    raise
-            except Exception:
-                if not buckets and last_http_err:
-                    raise last_http_err
+            if not buckets:
+                raise
 
         return buckets
 

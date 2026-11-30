@@ -272,14 +272,14 @@ class TestServerCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
             models_a = {
-                "models": {
-                    "gemini-4-neon": {"quotaInfo": {"remainingFraction": 0.90, "resetTime": "2099-01-01T05:00:00Z"}},
-                }
+                "groups": [
+                    {"name": "Gemini Models", "buckets": [{"window": "5h", "remainingFraction": 0.90, "resetTime": "2099-01-01T05:00:00Z"}]}
+                ]
             }
             models_b_lower = {
-                "models": {
-                    "gemini-4-neon": {"quotaInfo": {"remainingFraction": 0.40, "resetTime": "2099-01-01T06:00:00Z"}},
-                }
+                "groups": [
+                    {"name": "Gemini Models", "buckets": [{"window": "5h", "remainingFraction": 0.40, "resetTime": "2099-01-01T06:00:00Z"}]}
+                ]
             }
             with mock.patch.object(server, "read_oauth_token", return_value=("tok-a", "2099-01-01T00:00:00Z", "a@example.com")), \
                  mock.patch.object(qt, "_post_v1", return_value=models_a):
@@ -313,14 +313,14 @@ class TestServerCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
             models_window_1 = {
-                "models": {
-                    "gemini-2.5-flash": {"quotaInfo": {"remainingFraction": 0.76, "resetTime": "2026-11-30T09:30:51Z"}},
-                }
+                "groups": [
+                    {"name": "Gemini Models", "buckets": [{"window": "5h", "remainingFraction": 0.76, "resetTime": "2026-11-30T09:30:51Z"}]}
+                ]
             }
             models_window_2_lower = {
-                "models": {
-                    "gemini-2.5-flash": {"quotaInfo": {"remainingFraction": 0.18, "resetTime": "2026-12-03T07:09:40Z"}},
-                }
+                "groups": [
+                    {"name": "Gemini Models", "buckets": [{"window": "5h", "remainingFraction": 0.18, "resetTime": "2026-12-03T07:09:40Z"}]}
+                ]
             }
             # Initial baseline in Window 1 (5h rolling quota at 76%)
             with mock.patch.object(server, "read_oauth_token", return_value=("tok-1", "2099-01-01T00:00:00Z", "u@test")), \
@@ -354,21 +354,21 @@ class TestServerCore(unittest.TestCase):
             qt = server.QuotaTracker(Path(td) / "quota.db")
             # Baseline at 100% quota, resetTime is now + 5h
             models_baseline = {
-                "models": {
-                    "claude-sonnet-5-5-medium": {"quotaInfo": {"remainingFraction": 1.0, "resetTime": "2026-11-30T14:43:08Z"}},
-                }
+                "groups": [
+                    {"name": "Claude and GPT models", "buckets": [{"window": "5h", "remainingFraction": 1.0, "resetTime": "2026-11-30T14:43:08Z"}]}
+                ]
             }
             # 10 seconds later, quota is still 100%, resetTime drifts by 10s
             models_drift = {
-                "models": {
-                    "claude-sonnet-5-5-medium": {"quotaInfo": {"remainingFraction": 1.0, "resetTime": "2026-11-30T14:43:18Z"}},
-                }
+                "groups": [
+                    {"name": "Claude and GPT models", "buckets": [{"window": "5h", "remainingFraction": 1.0, "resetTime": "2026-11-30T14:43:18Z"}]}
+                ]
             }
             # Later, quota drops to 95%
             models_consumed = {
-                "models": {
-                    "claude-sonnet-5-5-medium": {"quotaInfo": {"remainingFraction": 0.95, "resetTime": "2026-11-30T14:43:25Z"}},
-                }
+                "groups": [
+                    {"name": "Claude and GPT models", "buckets": [{"window": "5h", "remainingFraction": 0.95, "resetTime": "2026-11-30T14:43:25Z"}]}
+                ]
             }
             with mock.patch.object(server, "read_oauth_token", return_value=("tok-1", "2099-01-01T00:00:00Z", "u@test")), \
                  mock.patch.object(qt, "_post_v1", return_value=models_baseline):
@@ -405,21 +405,21 @@ class TestServerCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
             models_baseline = {
-                "models": {
-                    "gemini-2.5-flash": {"quotaInfo": {"remainingFraction": 0.80, "resetTime": "2026-11-30T09:30:51Z"}},
-                }
+                "groups": [
+                    {"name": "Gemini Models", "buckets": [{"window": "5h", "remainingFraction": 0.80, "resetTime": "2026-11-30T09:30:51Z"}]}
+                ]
             }
             # 1. Legitimate heavy 30% drop (within 50% threshold) -> should be recorded
             models_heavy_drop = {
-                "models": {
-                    "gemini-2.5-flash": {"quotaInfo": {"remainingFraction": 0.50, "resetTime": "2026-11-30T09:30:51Z"}},
-                }
+                "groups": [
+                    {"name": "Gemini Models", "buckets": [{"window": "5h", "remainingFraction": 0.50, "resetTime": "2026-11-30T09:30:51Z"}]}
+                ]
             }
             # 2. Sudden massive 60% drop without resetTime changing -> should be discarded as anomaly
             models_spike_drop = {
-                "models": {
-                    "gemini-2.5-flash": {"quotaInfo": {"remainingFraction": 0.20, "resetTime": "2026-11-30T09:30:51Z"}},
-                }
+                "groups": [
+                    {"name": "Gemini Models", "buckets": [{"window": "5h", "remainingFraction": 0.20, "resetTime": "2026-11-30T09:30:51Z"}]}
+                ]
             }
             with mock.patch.object(server, "read_oauth_token", return_value=("tok-1", "2099-01-01T00:00:00Z", "u@test")), \
                  mock.patch.object(qt, "_post_v1", return_value=models_baseline):
@@ -458,50 +458,52 @@ class TestServerCore(unittest.TestCase):
             st2 = qt.get_state(cid="aaaaaaaa-0000-0000-0000-000000000002", active_bucket="gemini-5h")
             self.assertEqual(st2["convDeltas"], [])
 
-    def test_fetch_buckets_deterministic_and_prefers_short_term_quota(self):
+    def test_fetch_buckets_from_cloudcode_summary(self):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
-            # Models map with tiered (multi-day) and standard (5h rolling)
-            models_map = {
-                "gemini-3.8-flash-tiered": {
-                    "quotaInfo": {"remainingFraction": 0.15, "resetTime": "2026-12-03T07:09:40Z"}
-                },
-                "gemini-2.5-flash": {
-                    "quotaInfo": {"remainingFraction": 0.75, "resetTime": "2026-11-30T13:30:00Z"}
-                },
-                "claude-opus-5-5-medium": {
-                    "quotaInfo": {"remainingFraction": 0.90, "resetTime": "2026-11-30T13:30:00Z"}
-                },
-                "claude-sonnet-5-5-high": {
-                    "quotaInfo": {"remainingFraction": 0.95, "resetTime": "2026-11-30T13:30:00Z"}
-                },
+            summary = {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"window": "5h", "remainingFraction": 0.75, "resetTime": "2026-11-30T13:30:00Z"},
+                            {"window": "weekly", "remainingFraction": 0.15, "resetTime": "2026-12-03T07:09:40Z"},
+                        ]
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"window": "5h", "remainingFraction": 0.90, "resetTime": "2026-11-30T13:30:00Z"},
+                            {"window": "weekly", "remainingFraction": 0.95, "resetTime": "2026-12-07T07:11:00Z"},
+                        ]
+                    }
+                ]
             }
-            with mock.patch.object(qt, "_post_v1", return_value={"models": models_map}), \
-                 mock.patch("time.time", return_value=1796010000.0): # ~2026-11-30 11:40
+            with mock.patch.object(qt, "_post_v1", return_value=summary):
                 buckets = qt._fetch_buckets("fake-tok")
 
             self.assertIn("gemini-5h", buckets)
+            self.assertIn("gemini-weekly", buckets)
             self.assertIn("3p-5h", buckets)
-            # Should prefer the 5-hour rolling reset candidate (gemini-2.5-flash) over weekly tiered
+            self.assertIn("3p-weekly", buckets)
             self.assertEqual(buckets["gemini-5h"]["resetTime"], "2026-11-30T13:30:00Z")
             self.assertAlmostEqual(buckets["gemini-5h"]["remainingFraction"], 0.75, places=6)
-            # Should pick deterministic candidate for 3p
             self.assertAlmostEqual(buckets["3p-5h"]["remainingFraction"], 0.90, places=6)
 
     def test_token_expired_auto_refreshes_transparently(self):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
             fake_401 = urllib.error.HTTPError(
-                url="https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+                url="https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
                 code=401,
                 msg="Unauthorized",
                 hdrs=None,
                 fp=None,
             )
             fake_models = {
-                "models": {
-                    "gemini-4-neon": {"quotaInfo": {"remainingFraction": 0.95, "resetTime": "2099-01-01T00:00:00Z"}},
-                }
+                "groups": [
+                    {"name": "Gemini Models", "buckets": [{"window": "5h", "remainingFraction": 0.95, "resetTime": "2099-01-01T00:00:00Z"}]}
+                ]
             }
             tokens = [
                 ("ya29.expired", "2020-01-01T00:00:00Z", "u@test"),
@@ -521,7 +523,7 @@ class TestServerCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
             fake_401 = urllib.error.HTTPError(
-                url="https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+                url="https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
                 code=401,
                 msg="Unauthorized",
                 hdrs=None,
@@ -542,9 +544,9 @@ class TestServerCore(unittest.TestCase):
                 post_mock.assert_not_called()
 
             fake_models = {
-                "models": {
-                    "gemini-4-neon": {"quotaInfo": {"remainingFraction": 0.95, "resetTime": "2099-01-01T00:00:00Z"}},
-                }
+                "groups": [
+                    {"name": "Gemini Models", "buckets": [{"window": "5h", "remainingFraction": 0.95, "resetTime": "2099-01-01T00:00:00Z"}]}
+                ]
             }
             with mock.patch.object(server, "read_oauth_token", return_value=("ya29.fresh", "2099-01-01T00:00:00Z", "u@test")), \
                  mock.patch.object(qt, "_post_v1", side_effect=[fake_models]):
