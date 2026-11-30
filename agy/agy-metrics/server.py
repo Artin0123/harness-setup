@@ -24,18 +24,26 @@ BASE_DIR = Path.home() / ".gemini" / "antigravity-cli"
 PLUGIN_DATA_DIR = BASE_DIR / "plugin_data" / "agy-metrics"
 QUOTA_DB_PATH = PLUGIN_DATA_DIR / "agy_metrics_quota.db"
 CLOUDCODE_BASE = "https://daily-cloudcode-pa.googleapis.com"
-USER_AGENT = "antigravity/1.5.16"
+USER_AGENT = "antigravity/1.5.20"
 
 # Quota accounting constants
-QUOTA_WINDOWS = {"5h": 5 * 3600, "weekly": 7 * 24 * 3600}  # window name -> length in seconds
-WINDOW_ROLLOVER_SEC = 3600.0       # a resetTime shift larger than this means the quota window was replaced
-WINDOW_START_SLACK_SEC = 60.0      # tolerance when deciding that a new window began after the previous poll
-QUOTA_POLL_BACKOFF_SEC = (6.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0)  # poll at +6s, then every 4s up to 30s total
+QUOTA_WINDOWS = {
+    "5h": 5 * 3600,
+    "weekly": 7 * 24 * 3600,
+}  # window name -> length in seconds
+WINDOW_ROLLOVER_SEC = (
+    3600.0  # a resetTime shift larger than this means the quota window was replaced
+)
+WINDOW_START_SLACK_SEC = (
+    60.0  # tolerance when deciding that a new window began after the previous poll
+)
+QUOTA_POLL_BACKOFF_SEC = (6.0, 3.0, 3.0)  # poll at +6s, then every 3s up to 12s total
 
 
 # ---------------------------------------------------------------------------
 # Protobuf wire decoder (zero external deps)
 # ---------------------------------------------------------------------------
+
 
 def read_varint(buf: bytes, i: int) -> tuple[int, int]:
     val = 0
@@ -149,7 +157,11 @@ def parse_gen_row(idx: int, data: bytes) -> dict | None:
                 break
 
     total_ctx = uncached_in + cached_in
-    tps = (total_out / streaming) if (total_out > 0 and streaming and streaming > 0) else None
+    tps = (
+        (total_out / streaming)
+        if (total_out > 0 and streaming and streaming > 0)
+        else None
+    )
     has_usage = 4 in m1 and (3 in usage or (ttft is not None and streaming is not None))
     if not has_usage:
         return None
@@ -169,7 +181,8 @@ def parse_gen_row(idx: int, data: bytes) -> dict | None:
         "contextTokens": total_ctx,
         "maxContextTokens": max_ctx,
         "totalOut": total_out,
-        "duration": (ttft or 0.0) + (streaming or 0.0),  # time to first token + streaming
+        "duration": (ttft or 0.0)
+        + (streaming or 0.0),  # time to first token + streaming
         "streaming": streaming,
         "tps": tps,
     }
@@ -205,10 +218,20 @@ def aggregate_requests(reqs: list[dict]) -> dict:
     }
 
 
-def group_by_turns(requests: list[dict], user_steps: list[tuple[int, str]]) -> list[dict]:
+def group_by_turns(
+    requests: list[dict], user_steps: list[tuple[int, str]]
+) -> list[dict]:
     if not user_steps:
-        return [{"turnNo": 1, "requestCount": len(requests), "startReq": 1, "endReq": len(requests),
-                 **aggregate_requests(requests), "time": "—"}]
+        return [
+            {
+                "turnNo": 1,
+                "requestCount": len(requests),
+                "startReq": 1,
+                "endReq": len(requests),
+                **aggregate_requests(requests),
+                "time": "—",
+            }
+        ]
 
     buckets: dict[int, list[dict]] = {i: [] for i in range(len(user_steps))}
     for r in requests:
@@ -232,14 +255,16 @@ def group_by_turns(requests: list[dict], user_steps: list[tuple[int, str]]) -> l
             continue
         start_req = cum_reqs + 1
         cum_reqs += len(reqs)
-        turns.append({
-            "turnNo": i + 1,
-            "requestCount": len(reqs),
-            "startReq": start_req,
-            "endReq": cum_reqs,
-            **aggregate_requests(reqs),
-            "time": user_steps[i][1],
-        })
+        turns.append(
+            {
+                "turnNo": i + 1,
+                "requestCount": len(reqs),
+                "startReq": start_req,
+                "endReq": cum_reqs,
+                **aggregate_requests(reqs),
+                "time": user_steps[i][1],
+            }
+        )
     return turns[::-1]
 
 
@@ -272,10 +297,14 @@ def inspect_conversation(cid: str) -> dict | None:
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
         try:
-            rows = conn.execute("SELECT idx, data FROM gen_metadata ORDER BY idx ASC").fetchall()
+            rows = conn.execute(
+                "SELECT idx, data FROM gen_metadata ORDER BY idx ASC"
+            ).fetchall()
             user_steps = [
                 (r[0], parse_step_time(r[1]))
-                for r in conn.execute("SELECT idx, metadata FROM steps WHERE step_type = 14 ORDER BY idx ASC").fetchall()
+                for r in conn.execute(
+                    "SELECT idx, metadata FROM steps WHERE step_type = 14 ORDER BY idx ASC"
+                ).fetchall()
             ]
         finally:
             conn.close()
@@ -302,7 +331,11 @@ def inspect_conversation(cid: str) -> dict | None:
 
     latest = requests[-1]
     turns = group_by_turns(requests, user_steps)
-    totals = {"requests": len(requests), "uncachedIn": sum(r["uncachedIn"] for r in requests), **aggregate_requests(requests)}
+    totals = {
+        "requests": len(requests),
+        "uncachedIn": sum(r["uncachedIn"] for r in requests),
+        **aggregate_requests(requests),
+    }
     result = {
         "id": cid,
         "latest": latest,
@@ -352,6 +385,7 @@ def snapshot_signature() -> tuple:
 # Direct OAuth Token Reader & v1internal Quota Tracker (Scheme D)
 # ---------------------------------------------------------------------------
 
+
 def _parse_iso_ts(val: str | None) -> float:
     if not val:
         return 0.0
@@ -377,17 +411,30 @@ def _read_windows_credential(target: str) -> str | None:
     if os.name != "nt":
         return None
     try:
+
         class CREDENTIAL(ctypes.Structure):
             _fields_ = [
-                ("Flags", wt.DWORD), ("Type", wt.DWORD), ("TargetName", wt.LPWSTR),
-                ("Comment", wt.LPWSTR), ("LastWritten", wt.FILETIME),
-                ("CredentialBlobSize", wt.DWORD), ("CredentialBlob", ctypes.POINTER(ctypes.c_byte)),
-                ("Persist", wt.DWORD), ("AttributeCount", wt.DWORD), ("Attributes", ctypes.c_void_p),
-                ("TargetAlias", wt.LPWSTR), ("UserName", wt.LPWSTR),
+                ("Flags", wt.DWORD),
+                ("Type", wt.DWORD),
+                ("TargetName", wt.LPWSTR),
+                ("Comment", wt.LPWSTR),
+                ("LastWritten", wt.FILETIME),
+                ("CredentialBlobSize", wt.DWORD),
+                ("CredentialBlob", ctypes.POINTER(ctypes.c_byte)),
+                ("Persist", wt.DWORD),
+                ("AttributeCount", wt.DWORD),
+                ("Attributes", ctypes.c_void_p),
+                ("TargetAlias", wt.LPWSTR),
+                ("UserName", wt.LPWSTR),
             ]
 
         advapi32 = ctypes.windll.advapi32
-        advapi32.CredReadW.argtypes = [wt.LPWSTR, wt.DWORD, wt.DWORD, ctypes.POINTER(ctypes.POINTER(CREDENTIAL))]
+        advapi32.CredReadW.argtypes = [
+            wt.LPWSTR,
+            wt.DWORD,
+            wt.DWORD,
+            ctypes.POINTER(ctypes.POINTER(CREDENTIAL)),
+        ]
         advapi32.CredReadW.restype = wt.BOOL
         advapi32.CredFree.argtypes = [ctypes.c_void_p]
 
@@ -395,7 +442,9 @@ def _read_windows_credential(target: str) -> str | None:
         if not advapi32.CredReadW(target, 1, 0, ctypes.byref(pcred)):
             return None
         try:
-            raw = ctypes.string_at(pcred.contents.CredentialBlob, pcred.contents.CredentialBlobSize)
+            raw = ctypes.string_at(
+                pcred.contents.CredentialBlob, pcred.contents.CredentialBlobSize
+            )
             return raw.decode("utf-8", errors="ignore")
         finally:
             advapi32.CredFree(pcred)
@@ -403,8 +452,12 @@ def _read_windows_credential(target: str) -> str | None:
         return None
 
 
-_AUTH_EMAIL_RE = re.compile(r"authenticated successfully as ([^\s@,;)\]]+@[^\s@,;)\]]+)")
-_SEND_CID_RE = re.compile(r"SEND_USER_CASCADE_MESSAGE_LATENCY\b.*?cascade_id:([0-9a-fA-F-]{8,64})")
+_AUTH_EMAIL_RE = re.compile(
+    r"authenticated successfully as ([^\s@,;)\]]+@[^\s@,;)\]]+)"
+)
+_SEND_CID_RE = re.compile(
+    r"SEND_USER_CASCADE_MESSAGE_LATENCY\b.*?cascade_id:([0-9a-fA-F-]{8,64})"
+)
 _LOGOUT_MARKER = "Logging out current user"
 _CLI_LOG_CACHE: dict[str, tuple[int, int, dict[str, str], str]] = {}
 _CLI_LOG_CACHE_LOCK = threading.Lock()
@@ -459,7 +512,9 @@ def get_latest_cli_log_email(log_dir: Path | None = None, limit: int = 10) -> st
     directory = log_dir or (BASE_DIR / "log")
     if not directory.is_dir():
         return ""
-    logs = sorted(directory.glob("cli-*.log"), key=lambda p: p.name, reverse=True)[:limit]
+    logs = sorted(directory.glob("cli-*.log"), key=lambda p: p.name, reverse=True)[
+        :limit
+    ]
     for log_file in logs:
         _, final_email = _parse_cli_log_cached(log_file)
         if final_email:
@@ -505,7 +560,12 @@ def read_oauth_token(
             tok = (parsed.get("token") or {}).get("access_token")
             if tok:
                 exp_s = (parsed.get("token") or {}).get("expiry")
-                file_cand = (_parse_iso_ts(exp_s), tok, exp_s, parsed.get("id_token_email"))
+                file_cand = (
+                    _parse_iso_ts(exp_s),
+                    tok,
+                    exp_s,
+                    parsed.get("id_token_email"),
+                )
         except Exception:
             pass
 
@@ -517,7 +577,12 @@ def read_oauth_token(
                 tok = (parsed.get("token") or {}).get("access_token")
                 if tok:
                     exp_s = (parsed.get("token") or {}).get("expiry")
-                    cred_cand = (_parse_iso_ts(exp_s), tok, exp_s, parsed.get("id_token_email"))
+                    cred_cand = (
+                        _parse_iso_ts(exp_s),
+                        tok,
+                        exp_s,
+                        parsed.get("id_token_email"),
+                    )
             except Exception:
                 pass
 
@@ -628,7 +693,11 @@ def _win32_list_agy_pids() -> list[int]:
 def model_family(model_name: str) -> str:
     """Quota is shared per family: 'gemini' or '3p' (Claude / GPT)."""
     low = (model_name or "").lower()
-    return "3p" if any(k in low for k in ("claude", "opus", "sonnet", "gpt", "3p")) else "gemini"
+    return (
+        "3p"
+        if any(k in low for k in ("claude", "opus", "sonnet", "gpt", "3p"))
+        else "gemini"
+    )
 
 
 def parse_quota_groups(groups: list | None) -> dict[str, dict]:
@@ -649,16 +718,23 @@ def parse_quota_groups(groups: list | None) -> dict[str, dict]:
                 frac = b.get("remaining_fraction")
             if frac is None or window not in QUOTA_WINDOWS:
                 continue
-            out.setdefault(f"{family}-{window}", {
-                "remainingFraction": float(frac),
-                "resetTime": b.get("resetTime") or b.get("reset_time") or "",
-            })
+            out.setdefault(
+                f"{family}-{window}",
+                {
+                    "remainingFraction": float(frac),
+                    "resetTime": b.get("resetTime") or b.get("reset_time") or "",
+                },
+            )
     return out
 
 
 def is_new_window(prev: dict, reset_ts: float) -> bool:
     """resetTime moved by more than an hour (either direction): the quota window was replaced."""
-    return prev["resetTs"] > 0 and reset_ts > 0 and abs(reset_ts - prev["resetTs"]) > WINDOW_ROLLOVER_SEC
+    return (
+        prev["resetTs"] > 0
+        and reset_ts > 0
+        and abs(reset_ts - prev["resetTs"]) > WINDOW_ROLLOVER_SEC
+    )
 
 
 def window_usage(window: str, prev: dict, fraction: float, reset_ts: float) -> float:
@@ -674,7 +750,10 @@ def window_usage(window: str, prev: dict, fraction: float, reset_ts: float) -> f
     e.g. 37% -> 35% -> 100% -> 97% consumes 2% + 0% + 3% = 5%.
     """
     if is_new_window(prev, reset_ts):
-        if reset_ts - QUOTA_WINDOWS[window] >= prev["polledAt"] - WINDOW_START_SLACK_SEC:
+        if (
+            reset_ts - QUOTA_WINDOWS[window]
+            >= prev["polledAt"] - WINDOW_START_SLACK_SEC
+        ):
             return max(0.0, 1.0 - fraction)
         return 0.0
     return max(0.0, prev["fraction"] - fraction)
@@ -711,8 +790,7 @@ class QuotaTracker:
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             # One row per observed quota drop, charged to a conversation's request.
-            conn.execute(
-                """
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS quota_usage (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts REAL NOT NULL,
@@ -721,9 +799,10 @@ class QuotaTracker:
                     req_count INTEGER NOT NULL,
                     used_fraction REAL NOT NULL
                 )
-                """
+                """)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_qu_conv ON quota_usage(conversation_id)"
             )
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_qu_conv ON quota_usage(conversation_id)")
             conn.commit()
         finally:
             conn.close()
@@ -745,7 +824,8 @@ class QuotaTracker:
     def record_conversation_activity(self, cid: str) -> bool:
         """Note a conversation's latest request count. Returns True if new requests appeared,
         in which case later quota drops are charged to that conversation's newest request.
-        A conversation never seen before counts from zero, so its very first request is charged."""
+        A conversation never seen before counts from zero, so its very first request is charged.
+        """
         if not cid:
             return False
         info = inspect_conversation(cid)
@@ -789,7 +869,10 @@ class QuotaTracker:
             req = urllib.request.Request(
                 f"http://{ls_addr}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
                 data=b"{}",
-                headers={"x-antigravity-csrf-token": csrf, "Content-Type": "application/json"},
+                headers={
+                    "x-antigravity-csrf-token": csrf,
+                    "Content-Type": "application/json",
+                },
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=3.0) as resp:
@@ -817,7 +900,9 @@ class QuotaTracker:
                 raise
         return buckets
 
-    def _try_cli_refresh_token(self, stale_token: str) -> tuple[str | None, str | None, str | None]:
+    def _try_cli_refresh_token(
+        self, stale_token: str
+    ) -> tuple[str | None, str | None, str | None]:
         """Auto-refresh expired OAuth token via `agy models` (rate-limited to once per 60s)."""
         with self._cli_refresh_lock:
             # Check if another thread or agy already refreshed the token
@@ -844,7 +929,11 @@ class QuotaTracker:
             prev_email = _norm_email(self._last_email)
             email_changed = bool(curr_email and prev_email and curr_email != prev_email)
             cooldown = 2.0 if force else min_interval
-            if not token_changed and not email_changed and (now - self._last_fetch_ts < cooldown):
+            if (
+                not token_changed
+                and not email_changed
+                and (now - self._last_fetch_ts < cooldown)
+            ):
                 return False
             self._last_fetch_ts = now
             self._last_token = token
@@ -889,7 +978,9 @@ class QuotaTracker:
             self._version += 1
             curr_email = _norm_email(email)
             prev_email = _norm_email(self._last_email)
-            account_switched = bool(curr_email and prev_email and curr_email != prev_email)
+            account_switched = bool(
+                curr_email and prev_email and curr_email != prev_email
+            )
             if curr_email:
                 self._last_email = curr_email
             if account_switched:
@@ -923,8 +1014,16 @@ class QuotaTracker:
             frac = info["remainingFraction"]
             reset_ts = _parse_iso_ts(info.get("resetTime"))
             prev = self._baseline.get(key)
-            lowest = frac if prev is None or is_new_window(prev, reset_ts) else min(prev["fraction"], frac)
-            self._baseline[key] = {"fraction": lowest, "resetTs": reset_ts, "polledAt": now}
+            lowest = (
+                frac
+                if prev is None or is_new_window(prev, reset_ts)
+                else min(prev["fraction"], frac)
+            )
+            self._baseline[key] = {
+                "fraction": lowest,
+                "resetTs": reset_ts,
+                "polledAt": now,
+            }
             if prev is None or active is None or family != active["family"]:
                 continue
             used = window_usage(window, prev, frac, reset_ts)
@@ -939,7 +1038,8 @@ class QuotaTracker:
         conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=2.0)
         try:
             rows = conn.execute(
-                "SELECT window, req_count, used_fraction FROM quota_usage WHERE conversation_id = ?", (cid,)
+                "SELECT window, req_count, used_fraction FROM quota_usage WHERE conversation_id = ?",
+                (cid,),
             ).fetchall()
         finally:
             conn.close()
@@ -963,7 +1063,9 @@ QUOTA_TRACKER = QuotaTracker(QUOTA_DB_PATH)
 
 def start_quota_watcher() -> None:
     """Background watcher. Scanning conversation files for new requests is cheap and runs every 0.8s;
-    the quota API is queried after a new request and stops as soon as a drop is observed (or after backoff)."""
+    the quota API is queried after a new request and stops as soon as a drop is observed (or after backoff).
+    """
+
     def _loop():
         try:
             QUOTA_TRACKER.refresh(force=True)
@@ -1005,7 +1107,9 @@ def start_quota_watcher() -> None:
     threading.Thread(target=_loop, daemon=True).start()
 
 
-def attach_turn_quotas(metrics: dict | None, usage: list[tuple[str, int, float]]) -> dict | None:
+def attach_turn_quotas(
+    metrics: dict | None, usage: list[tuple[str, int, float]]
+) -> dict | None:
     """Return a shallow copy of metrics with each turn's 5h / weekly quota usage summed in."""
     if not metrics or not metrics.get("turns") or not usage:
         return metrics
@@ -1015,7 +1119,11 @@ def attach_turn_quotas(metrics: dict | None, usage: list[tuple[str, int, float]]
         t_obj = dict(turn)
         if s_req and e_req:
             for window, field in (("5h", "quota5hPct"), ("weekly", "quotaWeeklyPct")):
-                hits = [pct for w, req, pct in usage if w == window and s_req <= req <= e_req]
+                hits = [
+                    pct
+                    for w, req, pct in usage
+                    if w == window and s_req <= req <= e_req
+                ]
                 if hits:
                     t_obj[field] = round(sum(hits), 4)
         turns_out.append(t_obj)
@@ -1039,7 +1147,11 @@ def get_active_payload(requested_cid: str = "", force_refresh: bool = False) -> 
     has_latest = bool(metrics and metrics.get("latest"))
     account_email = get_conversation_last_account(cid) if (cid and has_latest) else ""
     usage = QUOTA_TRACKER.usage_rows(cid)
-    totals = {w: round(sum(pct for uw, _, pct in usage if uw == w), 4) for w in QUOTA_WINDOWS if any(uw == w for uw, _, _ in usage)}
+    totals = {
+        w: round(sum(pct for uw, _, pct in usage if uw == w), 4)
+        for w in QUOTA_WINDOWS
+        if any(uw == w for uw, _, _ in usage)
+    }
 
     return {
         "conversation": conv_meta,
@@ -1056,6 +1168,7 @@ def get_active_payload(requested_cid: str = "", force_refresh: bool = False) -> 
 # ---------------------------------------------------------------------------
 # HTTP Server
 # ---------------------------------------------------------------------------
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
@@ -1085,24 +1198,42 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
         if parsed.path == "/":
             info = {"service": "agy-metrics", "status": "ok"}
-            self._send(200, "application/json; charset=utf-8", json.dumps(info, ensure_ascii=False).encode("utf-8"))
+            self._send(
+                200,
+                "application/json; charset=utf-8",
+                json.dumps(info, ensure_ascii=False).encode("utf-8"),
+            )
         elif parsed.path == "/api/active":
-            cid = qs.get("id", [""])[0] or qs.get("cid", [""])[0] or qs.get("conversation_id", [""])[0]
+            cid = (
+                qs.get("id", [""])[0]
+                or qs.get("cid", [""])[0]
+                or qs.get("conversation_id", [""])[0]
+            )
             force = qs.get("refresh", ["0"])[0] in ("1", "true")
             data = get_active_payload(requested_cid=cid, force_refresh=force)
-            self._send(200, "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False).encode("utf-8"))
+            self._send(
+                200,
+                "application/json; charset=utf-8",
+                json.dumps(data, ensure_ascii=False).encode("utf-8"),
+            )
         elif parsed.path == "/api/ping":
             sig = snapshot_signature()[:3]
             token = f"{sig[0]}:{sig[1]}:{sig[2]}:{QUOTA_TRACKER.version()}"
-            self._send(200, "application/json; charset=utf-8", json.dumps({"token": token}).encode("utf-8"))
+            self._send(
+                200,
+                "application/json; charset=utf-8",
+                json.dumps({"token": token}).encode("utf-8"),
+            )
         else:
             self._send(404, "text/plain; charset=utf-8", b"Not Found")
 
     def do_POST(self):
         if urlparse(self.path).path == "/api/shutdown":
-            client_ip = (self.client_address[0] if self.client_address else "")
+            client_ip = self.client_address[0] if self.client_address else ""
             if client_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
-                self._send(403, "application/json; charset=utf-8", b'{"error":"loopback only"}')
+                self._send(
+                    403, "application/json; charset=utf-8", b'{"error":"loopback only"}'
+                )
                 return
             self._send(200, "application/json; charset=utf-8", b'{"ok":true}')
             threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -1114,7 +1245,12 @@ def is_agy_running() -> bool:
     try:
         if os.name == "nt":
             return bool(_win32_list_agy_pids())
-        res = subprocess.run(["pgrep", "-x", "agy"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        res = subprocess.run(
+            ["pgrep", "-x", "agy"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
         return res.returncode == 0
     except Exception:
         return True
@@ -1135,9 +1271,15 @@ def watch_agy_exit(server: ThreadingHTTPServer) -> None:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--lan", action="store_true", help="Bind to 0.0.0.0 for LAN access")
+    parser.add_argument(
+        "--lan", action="store_true", help="Bind to 0.0.0.0 for LAN access"
+    )
     parser.add_argument("--port", type=int, default=47891)
-    parser.add_argument("--no-watch-exit", action="store_true", help="Do not exit when agy stops running")
+    parser.add_argument(
+        "--no-watch-exit",
+        action="store_true",
+        help="Do not exit when agy stops running",
+    )
     args = parser.parse_args()
     host = "0.0.0.0" if args.lan else args.host
     start_quota_watcher()
