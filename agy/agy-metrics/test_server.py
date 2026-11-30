@@ -346,24 +346,35 @@ class TestServerCore(unittest.TestCase):
             rows = self._poll(qt, t + 20, **{"3p_5h": (0.95, t + 5 * 3600 + 25)}, family="3p")
             self.assertAlmostEqual(self._total(rows), 0.05, places=6)
 
-    def test_window_usage_rise_then_fall_counts_from_the_risen_value(self):
-        # 35% -> 36% -> 34% consumes 2%
+    def test_window_usage_rise_is_noise_only_new_lows_count(self):
+        # 35% -> 36% -> 34% consumes 1% (only the part below the lowest value seen)
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
             t, reset = self.T0, self.T0 + 3600
             self._poll(qt, t, gemini_5h=(0.35, reset))
             self.assertEqual(self._poll(qt, t + 10, gemini_5h=(0.36, reset)), [])
             rows = self._poll(qt, t + 20, gemini_5h=(0.34, reset))
-            self.assertAlmostEqual(self._total(rows), 0.02, places=6)
+            self.assertAlmostEqual(self._total(rows), 0.01, places=6)
 
-    def test_window_usage_upward_jitter_is_not_consumption_and_keeps_following_drops(self):
+    def test_window_usage_api_flip_flop_is_not_consumption(self):
+        # observed: 0.989933 -> 0.999586 -> 0.989933 with no usage in between
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
-            t, reset = self.T0, self.T0 + 86400
-            self._poll(qt, t, gemini_weekly=(0.0596, reset))
-            self.assertEqual(self._poll(qt, t + 10, gemini_weekly=(0.0610, reset)), [])
-            rows = self._poll(qt, t + 20, gemini_weekly=(0.0529, reset))
-            self.assertAlmostEqual(self._total(rows), 0.0081, places=6)
+            t, reset = self.T0, self.T0 + 3600
+            self._poll(qt, t, gemini_5h=(0.989933, reset))
+            self.assertEqual(self._poll(qt, t + 10, gemini_5h=(0.999586, reset)), [])
+            self.assertEqual(self._poll(qt, t + 20, gemini_5h=(0.989933, reset)), [])
+            rows = self._poll(qt, t + 30, gemini_5h=(0.979933, reset))
+            self.assertAlmostEqual(self._total(rows), 0.01, places=6)
+
+    def test_window_usage_new_window_resets_the_lowest_baseline(self):
+        with tempfile.TemporaryDirectory() as td:
+            qt = server.QuotaTracker(Path(td) / "quota.db")
+            t = self.T0
+            self._poll(qt, t, gemini_5h=(0.10, t + 3600))
+            self._poll(qt, t + 600, gemini_5h=(1.00, t + 600 + 5 * 3600))
+            rows = self._poll(qt, t + 1200, gemini_5h=(0.97, t + 600 + 5 * 3600))
+            self.assertAlmostEqual(self._total(rows), 0.03, places=6)
 
     def test_window_usage_has_no_artificial_cap(self):
         with tempfile.TemporaryDirectory() as td:
@@ -387,6 +398,26 @@ class TestServerCore(unittest.TestCase):
                 late = t + 10 + server.ATTRIBUTION_TTL_SEC + 1
                 rows = qt._apply_poll(self._bucket("gemini-5h", 0.70, reset), late)
             self.assertEqual(rows, [])
+
+    def test_first_request_of_a_new_conversation_is_charged(self):
+        with tempfile.TemporaryDirectory() as td:
+            qt = server.QuotaTracker(Path(td) / "quota.db")
+            cid = "a0000000-0000-0000-0000-000000000001"
+
+            def info(n):
+                return {"totals": {"requests": n}, "latest": {"model": "Gemini 4 Neon (Medium)"}}
+
+            # a conversation unseen until now: its first request is activity
+            with mock.patch.object(server, "inspect_conversation", return_value=info(5)):
+                self.assertTrue(qt.record_conversation_activity(cid))
+                self.assertFalse(qt.record_conversation_activity(cid))  # no new request
+            new_cid = "a0000000-0000-0000-0000-000000000002"
+            with mock.patch.object(server, "inspect_conversation", return_value=info(1)):
+                self.assertTrue(qt.record_conversation_activity(new_cid))
+            with qt._lock:
+                self.assertEqual((qt._active["cid"], qt._active["reqCount"], qt._active["family"]), (new_cid, 1, "gemini"))
+            with mock.patch.object(server, "inspect_conversation", return_value=info(2)):
+                self.assertTrue(qt.record_conversation_activity(new_cid))
 
     def test_quota_tracker_resets_baseline_on_account_switch_without_bogus_delta(self):
         with tempfile.TemporaryDirectory() as td:

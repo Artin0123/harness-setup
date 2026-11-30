@@ -30,9 +30,9 @@ USER_AGENT = "antigravity/1.5.16"
 QUOTA_WINDOWS = {"5h": 5 * 3600, "weekly": 7 * 24 * 3600}  # window name -> length in seconds
 WINDOW_ROLLOVER_SEC = 3600.0       # a resetTime shift larger than this means the quota window was replaced
 WINDOW_START_SLACK_SEC = 60.0      # tolerance when deciding that a new window began after the previous poll
-ATTRIBUTION_TTL_SEC = 120.0        # quota drops are charged to the latest active request for this long
-QUOTA_POLL_INTERVAL_SEC = 6.0      # follow-up poll cadence after conversation activity (quota updates lag)
-QUOTA_FOLLOWUP_SEC = 60.0          # how long follow-up polling continues after the last activity
+ATTRIBUTION_TTL_SEC = 30.0         # quota drops are charged to the latest active request for this long
+QUOTA_FIRST_POLL_SEC = 2.0         # query quota this long after a new request is detected
+QUOTA_SETTLE_POLL_SEC = 6.0        # one more query after the first, since quota updates lag the request
 
 
 # ---------------------------------------------------------------------------
@@ -314,24 +314,6 @@ def inspect_conversation(cid: str) -> dict | None:
             _CONV_CACHE.clear()
         _CONV_CACHE[cid] = (db_mtime, wal_mtime, result)
     return result
-
-
-def recent_conversation_ids(limit: int = 10) -> list[str]:
-    sum_db = BASE_DIR / "conversation_summaries.db"
-    if not sum_db.is_file():
-        return []
-    try:
-        conn = sqlite3.connect(f"file:{sum_db}?mode=ro", uri=True, timeout=1.0)
-        try:
-            rows = conn.execute(
-                "SELECT conversation_id FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        finally:
-            conn.close()
-        return [cid for (cid,) in rows if (BASE_DIR / "conversations" / f"{cid}.db").is_file()]
-    except Exception:
-        return []
 
 
 def snapshot_signature() -> tuple:
@@ -673,24 +655,28 @@ def parse_quota_groups(groups: list | None) -> dict[str, dict]:
     return out
 
 
-def window_usage(window: str, prev: dict, fraction: float, reset_ts: float) -> float:
-    """Quota fraction consumed between two polls of one bucket.
+def is_new_window(prev: dict, reset_ts: float) -> bool:
+    """resetTime moved by more than an hour (either direction): the quota window was replaced."""
+    return prev["resetTs"] > 0 and reset_ts > 0 and abs(reset_ts - prev["resetTs"]) > WINDOW_ROLLOVER_SEC
 
-    * Same window: the drop in remaining fraction. A rise is jitter and consumes nothing, but it
-      becomes the new baseline, so 35% -> 36% -> 34% consumes 2%.
-    * Window replaced (resetTime moved by more than an hour, in either direction): the old window's
-      leftover is unknowable, so it is ignored. The new window's usage (1 - remaining) is counted
-      only when the new window provably began after the previous poll (start = resetTime - length);
-      otherwise earlier usage cannot be attributed to this interval and nothing is counted.
-      e.g. 37% -> 35% -> 100% -> 97% consumes 2% + 0% + 3% = 5%.
+
+def window_usage(window: str, prev: dict, fraction: float, reset_ts: float) -> float:
+    """Quota fraction consumed since the previous poll of one bucket.
+
+    prev["fraction"] is the lowest remaining fraction seen in the current window. The API sometimes
+    flips between two slightly different values, so a rise is noise: only going below that lowest
+    value counts as consumption (35% -> 36% -> 34% consumes 1%; 99.0% -> 99.9% -> 99.0% consumes 0).
+
+    When the window was replaced the old window's leftover is unknowable and ignored. The new
+    window's usage (1 - remaining) counts only if it provably began after the previous poll
+    (start = resetTime - length); otherwise nothing is counted.
+    e.g. 37% -> 35% -> 100% -> 97% consumes 2% + 0% + 3% = 5%.
     """
-    prev_reset = prev["resetTs"]
-    if prev_reset > 0 and reset_ts > 0 and abs(reset_ts - prev_reset) > WINDOW_ROLLOVER_SEC:
+    if is_new_window(prev, reset_ts):
         if reset_ts - QUOTA_WINDOWS[window] >= prev["polledAt"] - WINDOW_START_SLACK_SEC:
             return max(0.0, 1.0 - fraction)
         return 0.0
     return max(0.0, prev["fraction"] - fraction)
-
 
 
 class QuotaTracker:
@@ -756,7 +742,8 @@ class QuotaTracker:
 
     def record_conversation_activity(self, cid: str) -> bool:
         """Note a conversation's latest request count. Returns True if new requests appeared,
-        in which case later quota drops are charged to that conversation's newest request."""
+        in which case later quota drops are charged to that conversation's newest request.
+        A conversation never seen before counts from zero, so its very first request is charged."""
         if not cid:
             return False
         info = inspect_conversation(cid)
@@ -765,20 +752,12 @@ class QuotaTracker:
         requests = info["totals"]["requests"]
         family = model_family(info["latest"].get("model", ""))
         with self._lock:
-            prev = self._conv_requests.get(cid)
+            prev = self._conv_requests.get(cid, 0)
             self._conv_requests[cid] = requests
-            if prev is None or requests <= prev:
+            if requests <= prev:
                 return False
             self._active = {"cid": cid, "reqCount": requests, "family": family, "ts": time.time()}
             return True
-
-    def seed_watermarks(self) -> None:
-        """Establish initial token baselines for recent conversations so the very next turn produces a clean delta."""
-        try:
-            for cid in recent_conversation_ids(10):
-                self.record_conversation_activity(cid)
-        except Exception:
-            pass
 
     def has_new_token_while_errored(self) -> bool:
         with self._lock:
@@ -945,7 +924,8 @@ class QuotaTracker:
             frac = info["remainingFraction"]
             reset_ts = _parse_iso_ts(info.get("resetTime"))
             prev = self._baseline.get(key)
-            self._baseline[key] = {"fraction": frac, "resetTs": reset_ts, "polledAt": now}
+            lowest = frac if prev is None or is_new_window(prev, reset_ts) else min(prev["fraction"], frac)
+            self._baseline[key] = {"fraction": lowest, "resetTs": reset_ts, "polledAt": now}
             if prev is None or active is None or family != active["family"]:
                 continue
             used = window_usage(window, prev, frac, reset_ts)
@@ -979,14 +959,13 @@ QUOTA_TRACKER = QuotaTracker(QUOTA_DB_PATH)
 
 
 def start_quota_watcher() -> None:
-    """Background watcher: polls quota after conversation activity (quota updates lag the request,
-    so polling continues for a while) and whenever the OAuth account changes."""
+    """Background watcher. Scanning conversation files for new requests is cheap and runs every 0.8s;
+    the quota API is only queried shortly after a new request, and once more after it settles."""
     def _loop():
-        QUOTA_TRACKER.seed_watermarks()
         QUOTA_TRACKER.refresh(force=True)
         last_sig = snapshot_signature()
         next_poll = 0.0
-        poll_until = 0.0
+        settle_pending = False
         tick = 0
         while True:
             time.sleep(0.8)
@@ -996,14 +975,13 @@ def start_quota_watcher() -> None:
             if sig[:3] != last_sig[:3]:
                 last_sig = sig
                 cid = sig[3]
-                if cid and QUOTA_TRACKER.record_conversation_activity(cid):
-                    next_poll = now + 1.5  # coalesce rapid tool-call bursts
-                    poll_until = now + QUOTA_FOLLOWUP_SEC
+                if cid and QUOTA_TRACKER.record_conversation_activity(cid) and not next_poll:
+                    next_poll = now + QUOTA_FIRST_POLL_SEC
+                    settle_pending = True
             if next_poll and now >= next_poll:
-                QUOTA_TRACKER.refresh(force=False, min_interval=QUOTA_POLL_INTERVAL_SEC)
-                next_poll = now + QUOTA_POLL_INTERVAL_SEC
-                if next_poll > poll_until:
-                    next_poll = 0.0
+                QUOTA_TRACKER.refresh(force=True)
+                next_poll = now + QUOTA_SETTLE_POLL_SEC if settle_pending else 0.0
+                settle_pending = False
             elif tick % 3 == 0 and QUOTA_TRACKER.has_auth_change():
                 QUOTA_TRACKER.refresh(force=True)
 
