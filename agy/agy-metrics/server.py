@@ -37,7 +37,12 @@ WINDOW_ROLLOVER_SEC = (
 WINDOW_START_SLACK_SEC = (
     60.0  # tolerance when deciding that a new window began after the previous poll
 )
-QUOTA_POLL_BACKOFF_SEC = (6.0, 3.0, 3.0)  # poll at +6s, then every 3s up to 12s total
+QUOTA_POLL_BACKOFF_SEC = (
+    6.0,
+    4.0,
+    4.0,
+    6.0,
+)  # poll at +6s, then every 3s up to 20s total
 
 
 # ---------------------------------------------------------------------------
