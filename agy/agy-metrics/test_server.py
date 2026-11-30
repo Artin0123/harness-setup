@@ -392,11 +392,10 @@ class TestServerCore(unittest.TestCase):
             # Gemini activity: the 3p drop belongs to some other client
             rows = self._poll(qt, t + 10, gemini_5h=(0.88, reset), **{"3p_5h": (0.80, reset)})
             self.assertEqual([(r[2], round(r[4], 6)) for r in rows], [("5h", 0.02)])
-            # Activity older than the attribution TTL is not charged
+            # Once active is cleared after polling finishes, subsequent drops are not charged
+            qt.clear_active()
             with qt._lock:
-                qt._active = {"cid": "cid-1", "reqCount": 7, "family": "gemini", "ts": t + 10}
-                late = t + 10 + server.ATTRIBUTION_TTL_SEC + 1
-                rows = qt._apply_poll(self._bucket("gemini-5h", 0.70, reset), late)
+                rows = qt._apply_poll(self._bucket("gemini-5h", 0.70, reset), t + 20)
             self.assertEqual(rows, [])
 
     def test_first_request_of_a_new_conversation_is_charged(self):
@@ -519,7 +518,7 @@ class TestServerCore(unittest.TestCase):
                  mock.patch.object(qt, "_post_v1", side_effect=fake_401):
                 self.assertFalse(qt.refresh(force=True))
                 self.assertIn("Token 已過期", qt.error())
-                self.assertFalse(qt.has_new_token_while_errored())
+                self.assertFalse(qt.has_auth_change())
 
             with mock.patch.object(server, "read_oauth_token", return_value=("ya29.expired", "2020-01-01T00:00:00Z", "u@test")), \
                  mock.patch.object(qt, "_post_v1") as post_mock:
@@ -533,11 +532,11 @@ class TestServerCore(unittest.TestCase):
             }
             with mock.patch.object(server, "read_oauth_token", return_value=("ya29.fresh", "2099-01-01T00:00:00Z", "u@test")), \
                  mock.patch.object(qt, "_post_v1", side_effect=[fake_models]):
-                self.assertTrue(qt.has_new_token_while_errored())
+                self.assertTrue(qt.has_auth_change())
                 self.assertTrue(qt.refresh(force=True))
                 self.assertIsNone(qt.error())
                 self.assertEqual(qt.version(), 1)
-                self.assertFalse(qt.has_new_token_while_errored())
+                self.assertFalse(qt.has_auth_change())
 
     def test_fetch_buckets_from_ls_success(self):
         # Stop default patch to test _fetch_buckets_from_ls directly
