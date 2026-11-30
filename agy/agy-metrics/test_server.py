@@ -48,8 +48,9 @@ class TestServerCore(unittest.TestCase):
 
     def test_model_to_bucket(self):
         self.assertEqual(server.model_to_bucket("Gemini 4 Neon (Medium)"), "gemini-5h")
-        self.assertEqual(server.model_to_bucket("Claude Opus 5.5 (High)"), "3p-5h")
-        self.assertEqual(server.model_to_bucket("GPT-OSS 120B (Medium)"), "3p-5h")
+        self.assertEqual(server.model_to_bucket("Claude Opus 5.5 (High)"), "3p-opus-5h")
+        self.assertEqual(server.model_to_bucket("Claude Sonnet 5.5 (Medium)"), "3p-sonnet-5h")
+        self.assertEqual(server.model_to_bucket("GPT-OSS 120B (Medium)"), "3p-gpt-5h")
         self.assertEqual(server.model_to_bucket(""), "gemini-5h")
 
     def test_parse_gen_row(self):
@@ -338,6 +339,58 @@ class TestServerCore(unittest.TestCase):
                 self.assertAlmostEqual(qt._bucket_acc["gemini-5h"]["fraction"], 0.18, places=6)
                 self.assertEqual(qt._bucket_acc["gemini-5h"]["resetTime"], "2026-12-03T07:09:40Z")
                 self.assertEqual(qt._bucket_acc["gemini-5h"]["acc_reqs"], 0)
+
+    def test_quota_tracker_rolling_reset_time_drift_preserves_acc_reqs(self):
+        with tempfile.TemporaryDirectory() as td:
+            qt = server.QuotaTracker(Path(td) / "quota.db")
+            # Baseline at 100% quota, resetTime is now + 5h
+            models_baseline = {
+                "models": {
+                    "claude-sonnet-5-5-medium": {"quotaInfo": {"remainingFraction": 1.0, "resetTime": "2026-11-30T14:43:08Z"}},
+                }
+            }
+            # 10 seconds later, quota is still 100%, resetTime drifts by 10s
+            models_drift = {
+                "models": {
+                    "claude-sonnet-5-5-medium": {"quotaInfo": {"remainingFraction": 1.0, "resetTime": "2026-11-30T14:43:18Z"}},
+                }
+            }
+            # Later, quota drops to 95%
+            models_consumed = {
+                "models": {
+                    "claude-sonnet-5-5-medium": {"quotaInfo": {"remainingFraction": 0.95, "resetTime": "2026-11-30T14:43:25Z"}},
+                }
+            }
+            with mock.patch.object(server, "read_oauth_token", return_value=("tok-1", "2099-01-01T00:00:00Z", "u@test")), \
+                 mock.patch.object(qt, "_post_v1", return_value=models_baseline):
+                self.assertTrue(qt.refresh(force=True))
+
+            # Simulate activity on Claude
+            with qt._lock:
+                qt._bucket_acc["3p-sonnet-5h"]["acc_reqs"] = 2
+                qt._bucket_acc["3p-sonnet-5h"]["last_cid"] = "0dc51ed9-efa5-484a-a70f-7111ced00f18"
+                qt._bucket_acc["3p-sonnet-5h"]["last_model"] = "Claude Sonnet 5.5 (Medium)"
+                qt._bucket_acc["3p-sonnet-5h"]["last_req_count"] = 5
+
+            # Second poll: 10s drift. acc_reqs must NOT be wiped!
+            qt._last_fetch_ts = 0.0
+            with mock.patch.object(server, "read_oauth_token", return_value=("tok-1", "2099-01-01T00:00:00Z", "u@test")), \
+                 mock.patch.object(qt, "_post_v1", return_value=models_drift):
+                self.assertTrue(qt.refresh(force=True))
+
+            with qt._lock:
+                self.assertEqual(qt._bucket_acc["3p-sonnet-5h"]["acc_reqs"], 2)
+                self.assertEqual(qt._bucket_acc["3p-sonnet-5h"]["resetTime"], "2026-11-30T14:43:18Z")
+
+            # Third poll: quota drops to 0.95. Delta must be recorded!
+            qt._last_fetch_ts = 0.0
+            with mock.patch.object(server, "read_oauth_token", return_value=("tok-1", "2099-01-01T00:00:00Z", "u@test")), \
+                 mock.patch.object(qt, "_post_v1", return_value=models_consumed):
+                self.assertTrue(qt.refresh(force=True))
+
+            st = qt.get_state(cid="0dc51ed9-efa5-484a-a70f-7111ced00f18", active_bucket="3p-sonnet-5h")
+            self.assertEqual(len(st["convDeltas"]), 1)
+            self.assertAlmostEqual(st["convTotalDeltaPct"], 5.0, places=4)
 
     def test_quota_tracker_anomaly_safeguard_discards_spike_and_allows_legitimate_drop(self):
         with tempfile.TemporaryDirectory() as td:

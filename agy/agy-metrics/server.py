@@ -665,7 +665,13 @@ def _win32_list_agy_pids() -> list[int]:
 
 def model_to_bucket(model_name: str) -> str:
     low = (model_name or "").lower()
-    if any(k in low for k in ("claude", "gpt", "opus", "sonnet")):
+    if "opus" in low:
+        return "3p-opus-5h"
+    if "sonnet" in low:
+        return "3p-sonnet-5h"
+    if "gpt" in low:
+        return "3p-gpt-5h"
+    if any(k in low for k in ("claude", "3p")):
         return "3p-5h"
     return "gemini-5h"
 
@@ -828,7 +834,10 @@ class QuotaTracker:
         # non-deterministic Protobuf Map serialization order jumping between models.
         now_ts = time.time()
         gemini_cands: list[tuple[str, dict]] = []
-        third_party_cands: list[tuple[str, dict]] = []
+        sonnet_cands: list[tuple[str, dict]] = []
+        opus_cands: list[tuple[str, dict]] = []
+        gpt_cands: list[tuple[str, dict]] = []
+        other_3p_cands: list[tuple[str, dict]] = []
 
         for mid, minfo in sorted(models_map.items()):
             qi = minfo.get("quotaInfo")
@@ -837,8 +846,14 @@ class QuotaTracker:
             low = mid.lower()
             if low.startswith("gemini-"):
                 gemini_cands.append((mid, qi))
-            elif low.startswith("claude-") or low.startswith("gpt-"):
-                third_party_cands.append((mid, qi))
+            elif "opus" in low:
+                opus_cands.append((mid, qi))
+            elif "sonnet" in low:
+                sonnet_cands.append((mid, qi))
+            elif "gpt" in low:
+                gpt_cands.append((mid, qi))
+            elif low.startswith("claude-") or low.startswith("3p-"):
+                other_3p_cands.append((mid, qi))
 
         def _sort_gemini_key(item: tuple[str, dict]) -> tuple:
             mid, qi = item
@@ -855,44 +870,56 @@ class QuotaTracker:
                 low,
             )
 
-        gemini_qi = None
-        if gemini_cands:
-            gemini_cands.sort(key=_sort_gemini_key)
-            gemini_qi = gemini_cands[0][1]
-
-        def _sort_3p_key(item: tuple[str, dict]) -> tuple:
+        def _sort_3p_tier_key(item: tuple[str, dict]) -> tuple:
             mid, qi = item
             low = mid.lower()
             rt_str = qi.get("resetTime") or ""
             rt_ts = _parse_iso_ts(rt_str)
             is_5h_window = (now_ts - 300 <= rt_ts <= now_ts + 7 * 3600)
             is_untiered = ("-tiered" not in low)
-            is_sonnet = ("sonnet" in low)
-            is_high = ("high" in low)
+            family_rank = 0 if "sonnet" in low else (1 if "opus" in low else 2)
+            # Tier preference: Medium (standard default) > High > Low
+            tier_rank = 0 if "medium" in low else (1 if "high" in low else 2)
             return (
                 0 if is_5h_window else 1,
                 0 if is_untiered else 1,
-                0 if is_sonnet else 1,
-                0 if is_high else 1,
+                family_rank,
+                tier_rank,
                 low,
             )
 
-        third_party_qi = None
-        if third_party_cands:
-            third_party_cands.sort(key=_sort_3p_key)
-            third_party_qi = third_party_cands[0][1]
-
-        if gemini_qi is not None:
+        if gemini_cands:
+            gemini_cands.sort(key=_sort_gemini_key)
+            gqi = gemini_cands[0][1]
             buckets["gemini-5h"] = {
                 "bucketId": "gemini-5h",
-                "remainingFraction": float(gemini_qi["remainingFraction"]),
-                "resetTime": gemini_qi.get("resetTime", ""),
+                "remainingFraction": float(gqi["remainingFraction"]),
+                "resetTime": gqi.get("resetTime", ""),
             }
-        if third_party_qi is not None:
+
+        def _populate_bucket(bkey: str, cands: list[tuple[str, dict]]) -> None:
+            if cands:
+                cands.sort(key=_sort_3p_tier_key)
+                qi = cands[0][1]
+                buckets[bkey] = {
+                    "bucketId": bkey,
+                    "remainingFraction": float(qi["remainingFraction"]),
+                    "resetTime": qi.get("resetTime", ""),
+                }
+
+        _populate_bucket("3p-sonnet-5h", sonnet_cands)
+        _populate_bucket("3p-opus-5h", opus_cands)
+        _populate_bucket("3p-gpt-5h", gpt_cands)
+
+        # General 3p-5h fallback (prefers sonnet > opus > gpt)
+        all_3p = sonnet_cands + opus_cands + gpt_cands + other_3p_cands
+        if all_3p:
+            all_3p.sort(key=_sort_3p_tier_key)
+            qi = all_3p[0][1]
             buckets["3p-5h"] = {
                 "bucketId": "3p-5h",
-                "remainingFraction": float(third_party_qi["remainingFraction"]),
-                "resetTime": third_party_qi.get("resetTime", ""),
+                "remainingFraction": float(qi["remainingFraction"]),
+                "resetTime": qi.get("resetTime", ""),
             }
         return buckets
 
@@ -1014,10 +1041,8 @@ class QuotaTracker:
                 prev_frac = acc["fraction"]
                 prev_reset = acc["resetTime"]
 
-                # Detect quota window reset, upward jump, or resetTime change -> reset baseline without recording bogus delta
-                reset_time_changed = bool(prev_reset and curr_reset and prev_reset != curr_reset)
-                upward_jump = bool(prev_frac is not None and curr_frac > prev_frac + 1e-6)
-                if prev_frac is None or upward_jump or reset_time_changed:
+                # 1. First baseline initialization
+                if prev_frac is None:
                     acc["fraction"] = curr_frac
                     acc["resetTime"] = curr_reset
                     acc["acc_reqs"] = 0
@@ -1026,10 +1051,33 @@ class QuotaTracker:
                     acc["acc_out"] = 0
                     continue
 
+                # 2. Upward quota jump (window reset or quota restored)
+                if curr_frac > prev_frac + 1e-6:
+                    acc["fraction"] = curr_frac
+                    acc["resetTime"] = curr_reset
+                    acc["acc_reqs"] = 0
+                    acc["acc_uncached"] = 0
+                    acc["acc_cached"] = 0
+                    acc["acc_out"] = 0
+                    continue
+
+                # 3. Quota remained unchanged
+                if abs(curr_frac - prev_frac) <= 1e-6:
+                    # Update resetTime (e.g. rolling window drift) without wiping accumulated requests!
+                    acc["resetTime"] = curr_reset
+                    continue
+
+                # 4. Quota decreased (curr_frac < prev_frac - 1e-6)
                 delta_frac = prev_frac - curr_frac
-                # Anomaly safeguard: a single polling delta on a 5h quota cannot legitimately drop > 50% (0.50).
-                # If an external burst or quota glitch occurs, treat as baseline update without recording bogus delta.
-                if delta_frac > MAX_SINGLE_DELTA_FRACTION:
+
+                # Check if this decrease occurred across a true window jump (resetTime shifted by > 1 hour)
+                prev_reset_ts = _parse_iso_ts(prev_reset)
+                curr_reset_ts = _parse_iso_ts(curr_reset)
+                true_window_jump = bool(prev_reset_ts > 0 and curr_reset_ts > 0 and abs(curr_reset_ts - prev_reset_ts) > 3600)
+
+                # Anomaly safeguard: a single polling delta cannot legitimately drop > 50% (0.50),
+                # and cross-window transitions (> 1h jump) should reset baseline without recording bogus delta.
+                if delta_frac > MAX_SINGLE_DELTA_FRACTION or true_window_jump:
                     acc["fraction"] = curr_frac
                     acc["resetTime"] = curr_reset
                     acc["acc_reqs"] = 0
@@ -1112,7 +1160,12 @@ class QuotaTracker:
 
     def _filter_5h_deltas(self, conv_deltas: list[dict], active_bucket: str | None) -> tuple[list[dict], float | None]:
         if active_bucket:
-            deltas_5h = [d for d in conv_deltas if d.get("bucketKey") == active_bucket and d.get("deltaPct", 0) <= MAX_SINGLE_DELTA_PCT]
+            is_3p = active_bucket.startswith("3p-")
+            deltas_5h = [
+                d for d in conv_deltas
+                if (d.get("bucketKey") == active_bucket or (is_3p and str(d.get("bucketKey", "")).startswith("3p-")))
+                and d.get("deltaPct", 0) <= MAX_SINGLE_DELTA_PCT
+            ]
         else:
             deltas_5h = [d for d in conv_deltas if str(d.get("bucketKey", "")).endswith("-5h") and d.get("deltaPct", 0) <= MAX_SINGLE_DELTA_PCT]
         total_pct = round(sum(d["deltaPct"] for d in deltas_5h), 4) if deltas_5h else None
