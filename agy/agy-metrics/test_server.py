@@ -2,6 +2,7 @@
 """Unit tests for agy-metrics/server.py (zero external dependencies)."""
 
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -288,6 +289,31 @@ class TestServerCore(unittest.TestCase):
             self.assertEqual(events[0][0], cid2)
             self.assertEqual(events[0][2], "12/01 14:01")
             self.assertEqual(tailer.poll_events(), [])
+
+    def test_cli_log_tailer_tracks_active_older_named_log_by_mtime(self):
+        with tempfile.TemporaryDirectory() as td:
+            log_dir = Path(td)
+            active_log = log_dir / "cli-20261201_190000.log"
+            cid = "dddddddd-0000-0000-0000-000000000001"
+            active_log.write_text("", encoding="utf-8")
+            # Create 6 newer-named short-lived logs with older mtime
+            base_ts = time.time() - 100
+            for i in range(6):
+                p = log_dir / f"cli-20261201_20000{i}.log"
+                p.write_text("startup\n", encoding="utf-8")
+                os.utime(p, (base_ts + i, base_ts + i))
+
+            tailer = server.CliLogTailer(log_dir)
+            tailer.seed_existing()
+
+            with active_log.open("a", encoding="utf-8") as f:
+                f.write(
+                    f"I1201 20:20:00.000000 1 latency_breakdown.go:168] SEND_USER_CASCADE_MESSAGE_LATENCY map[cascade_id:{cid}]\n"
+                )
+            os.utime(active_log, (base_ts + 200, base_ts + 200))
+            events = tailer.poll_events()
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0][0], cid)
 
     def test_pending_turn_pre_request_quota_and_db_binding(self):
         with tempfile.TemporaryDirectory() as td:

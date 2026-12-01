@@ -735,33 +735,45 @@ class CliLogTailer:
     def _dir(self) -> Path:
         return self.log_dir or (BASE_DIR / "log")
 
-    def seed_existing(self) -> None:
-        """Seek existing cli-*.log files to EOF so historical sessions are not re-triggered."""
+    def _recent_logs(self, limit: int) -> list[tuple[Path, int]]:
         directory = self._dir()
         if not directory.is_dir():
-            return
-        for p in sorted(directory.glob("cli-*.log"), key=lambda x: x.name, reverse=True)[:10]:
-            try:
-                self._offsets[p] = p.stat().st_size
-            except OSError:
-                pass
+            return []
+        found: list[tuple[int, Path, int]] = []
+        try:
+            with os.scandir(directory) as entries:
+                for e in entries:
+                    if e.name.startswith("cli-") and e.name.endswith(".log"):
+                        try:
+                            st = e.stat()
+                            found.append((st.st_mtime_ns, Path(e.path), st.st_size))
+                        except OSError:
+                            pass
+        except OSError:
+            return []
+        found.sort(key=lambda x: x[0], reverse=True)
+        return [(p, sz) for _, p, sz in found[:limit]]
+
+    def seed_existing(self) -> None:
+        """Seek existing cli-*.log files to EOF so historical sessions are not re-triggered."""
+        for p, size in self._recent_logs(20):
+            self._offsets[p] = size
 
     def poll_events(self) -> list[tuple[str, float, str]]:
         """Return [(cid, ts, 'MM/DD HH:MM')] for newly appended user message send events."""
-        directory = self._dir()
-        if not directory.is_dir():
+        logs = self._recent_logs(5)
+        if not logs:
             return []
         events: list[tuple[str, float, str]] = []
         now = time.time()
         fallback_str = datetime.fromtimestamp(now).strftime("%m/%d %H:%M")
-        for p in reversed(sorted(directory.glob("cli-*.log"), key=lambda x: x.name, reverse=True)[:5]):
+        for p, size in reversed(logs):
+            prev = self._offsets.get(p, 0)
+            if size < prev:
+                prev = 0
+            if size == prev:
+                continue
             try:
-                size = p.stat().st_size
-                prev = self._offsets.get(p, 0)
-                if size < prev:
-                    prev = 0
-                if size == prev:
-                    continue
                 with p.open("rb") as f:
                     f.seek(prev)
                     chunk = f.read(size - prev)
