@@ -423,10 +423,31 @@ class TestServerCore(unittest.TestCase):
             cid = "c0000000-0000-0000-0000-000000000003"
             with mock.patch.object(server, "inspect_conversation", return_value=None):
                 row_id = qt.record_pending_turn(cid, self.T0, "12/01 14:03")
+            v_before = qt.version()
             with mock.patch.object(server, "read_oauth_token", return_value=("tok", "", "u@test")), \
                  mock.patch.object(qt, "_fetch_buckets", side_effect=RuntimeError("LS down")):
                 self.assertFalse(qt.fetch_for_pending(row_id))
             self.assertIn("LS down", qt.error())
+            self.assertGreater(qt.version(), v_before)
+            qt.mark_done(row_id)
+            self.assertFalse(qt.has_in_flight())
+
+    def test_sync_auth_state_clears_error_without_calling_quota_api(self):
+        with tempfile.TemporaryDirectory() as td:
+            qt = server.QuotaTracker(Path(td) / "quota.db")
+            with qt._lock:
+                qt._last_token = "tok-a"
+                qt._last_email = "a@example.com"
+                qt._error = "Quota API HTTP 401"
+            v_before = qt.version()
+            with mock.patch.object(server, "read_oauth_token", return_value=("tok-b", "", "b@example.com")), \
+                 mock.patch.object(qt, "_fetch_buckets") as fetch_mock:
+                self.assertTrue(qt.sync_auth_state())
+                fetch_mock.assert_not_called()
+            self.assertIsNone(qt.error())
+            self.assertGreater(qt.version(), v_before)
+            with mock.patch.object(server, "read_oauth_token", return_value=("tok-b", "", "b@example.com")):
+                self.assertFalse(qt.sync_auth_state())
 
     def test_account_switch_detected_and_refreshes_snapshot(self):
         with tempfile.TemporaryDirectory() as td:

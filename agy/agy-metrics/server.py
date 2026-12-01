@@ -735,39 +735,37 @@ class CliLogTailer:
     def _dir(self) -> Path:
         return self.log_dir or (BASE_DIR / "log")
 
-    def _recent_logs(self, limit: int) -> list[tuple[Path, int]]:
+    def _scan_logs(self) -> list[tuple[Path, int]]:
         directory = self._dir()
         if not directory.is_dir():
             return []
-        found: list[tuple[int, Path, int]] = []
+        found: list[tuple[Path, int]] = []
         try:
             with os.scandir(directory) as entries:
                 for e in entries:
                     if e.name.startswith("cli-") and e.name.endswith(".log"):
                         try:
-                            st = e.stat()
-                            found.append((st.st_mtime_ns, Path(e.path), st.st_size))
+                            found.append((Path(e.path), e.stat().st_size))
                         except OSError:
                             pass
         except OSError:
             return []
-        found.sort(key=lambda x: x[0], reverse=True)
-        return [(p, sz) for _, p, sz in found[:limit]]
+        return found
 
     def seed_existing(self) -> None:
         """Seek existing cli-*.log files to EOF so historical sessions are not re-triggered."""
-        for p, size in self._recent_logs(20):
+        for p, size in self._scan_logs():
             self._offsets[p] = size
 
     def poll_events(self) -> list[tuple[str, float, str]]:
         """Return [(cid, ts, 'MM/DD HH:MM')] for newly appended user message send events."""
-        logs = self._recent_logs(5)
+        logs = self._scan_logs()
         if not logs:
             return []
         events: list[tuple[str, float, str]] = []
         now = time.time()
         fallback_str = datetime.fromtimestamp(now).strftime("%m/%d %H:%M")
-        for p, size in reversed(logs):
+        for p, size in logs:
             prev = self._offsets.get(p, 0)
             if size < prev:
                 prev = 0
@@ -804,7 +802,7 @@ class QuotaTracker:
         self._last_email: str | None = None
         self._error: str | None = None
         self._version: int = 0
-        self._in_flight: bool = False
+        self._in_flight_ids: set[int] = set()
         self._init_db()
 
     def _init_db(self) -> None:
@@ -848,13 +846,33 @@ class QuotaTracker:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def set_in_flight(self, val: bool) -> None:
+    def mark_done(self, row_id: int) -> None:
         with self._lock:
-            self._in_flight = val
+            self._in_flight_ids.discard(row_id)
 
     def has_in_flight(self) -> bool:
         with self._lock:
-            return self._in_flight
+            return bool(self._in_flight_ids)
+
+    def sync_auth_state(self) -> bool:
+        """Update local auth state without calling the quota API; clears stale errors on switch."""
+        tok, _, email = read_oauth_token()
+        curr_email = _norm_email(email)
+        with self._lock:
+            prev_tok = self._last_token
+            prev_email = _norm_email(self._last_email)
+            changed = bool(
+                (curr_email and prev_email and curr_email != prev_email)
+                or (self._error and tok and tok != prev_tok)
+            )
+            if not changed:
+                return False
+            self._last_token = tok
+            if curr_email:
+                self._last_email = curr_email
+            self._error = None
+            self._version += 1
+            return True
 
     def has_auth_change(self) -> bool:
         with self._lock:
@@ -1017,13 +1035,15 @@ class QuotaTracker:
             conn.close()
         with self._lock:
             self._version += 1
-            self._in_flight = True
+            self._in_flight_ids.add(row_id)
         return row_id
 
     def fetch_for_pending(self, row_id: int) -> bool:
         """Fetch pre-request remaining quota once and store it on the pending turn row."""
         buckets = self._fetch_snapshot(bypass_cooldown=True)
         if not buckets:
+            with self._lock:
+                self._version += 1
             return False
         qmap = {k: v["remainingFraction"] for k, v in buckets.items()}
         conn = sqlite3.connect(self.db_path, timeout=5.0)
@@ -1154,17 +1174,25 @@ LOG_TAILER = CliLogTailer()
 
 
 def start_quota_watcher() -> None:
-    """Background watcher. Tails cli-*.log for user message sends and fetches pre-request quota once
-    (with up to 1 retry at 5s on failure).
+    """Background watcher. Tails cli-*.log for user message sends and dispatches non-blocking
+    pre-request quota fetches (with up to 1 retry at 5s on failure).
     """
     LOG_TAILER.seed_existing()
 
-    def _loop():
+    def _fetch_worker(row_id: int) -> None:
         try:
-            QUOTA_TRACKER.refresh(force=True)
+            if QUOTA_TRACKER.fetch_for_pending(row_id):
+                return
+            for delay in QUOTA_RETRY_DELAYS_SEC:
+                time.sleep(delay)
+                if QUOTA_TRACKER.fetch_for_pending(row_id):
+                    return
         except Exception:
             pass
-        pending_queue: list[tuple[int, float, list[float]]] = []
+        finally:
+            QUOTA_TRACKER.mark_done(row_id)
+
+    def _loop():
         last_auth_check = 0.0
         while True:
             time.sleep(WATCHER_POLL_INTERVAL_SEC)
@@ -1172,23 +1200,11 @@ def start_quota_watcher() -> None:
                 now = time.time()
                 for cid, ts, tstr in LOG_TAILER.poll_events():
                     row_id = QUOTA_TRACKER.record_pending_turn(cid, ts, tstr)
-                    pending_queue.append((row_id, now, list(QUOTA_RETRY_DELAYS_SEC)))
+                    threading.Thread(target=_fetch_worker, args=(row_id,), daemon=True).start()
 
-                next_queue: list[tuple[int, float, list[float]]] = []
-                for row_id, due_ts, retries in pending_queue:
-                    if now < due_ts:
-                        next_queue.append((row_id, due_ts, retries))
-                        continue
-                    ok = QUOTA_TRACKER.fetch_for_pending(row_id)
-                    if not ok and retries:
-                        next_queue.append((row_id, now + retries[0], retries[1:]))
-                pending_queue = next_queue
-                QUOTA_TRACKER.set_in_flight(bool(pending_queue))
-
-                if not pending_queue and (now - last_auth_check >= AUTH_CHECK_INTERVAL_SEC):
+                if now - last_auth_check >= AUTH_CHECK_INTERVAL_SEC:
                     last_auth_check = now
-                    if QUOTA_TRACKER.has_auth_change():
-                        QUOTA_TRACKER.refresh(force=True)
+                    QUOTA_TRACKER.sync_auth_state()
             except Exception:
                 pass
 
