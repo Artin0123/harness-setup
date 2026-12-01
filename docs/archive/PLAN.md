@@ -121,7 +121,11 @@ lab 資產可複用：`lab/mockserver.mjs`、`lab/lab-plugin-shim/*`（已是 �
 - 量測總帳（本機 2026-11-09）：`pwsh -NoProfile` 基線 ~224ms；執行使用者 profile 內容的時間 ~72–94ms（由 profile 內容決定）；前綴守衛開銷 +0–1ms（四檔鏈僅比單檔前綴慢 3 毫秒的原因：多出的存在守衛是 BCL 呼叫、無 cmdlet 模組自動載入）。前綴全 ASCII、無轉碼面；`$PROFILE` 在 `-NoProfile` 下仍被賦值（已驗證，前綴可依賴它）。
 - 平台實測（v2.2.6，真實安裝流程）：全域 `~/.config/opencode/plugins/` 會被發現並載入；專案 `.opencode/plugins/` 有被載入但 `plugin list` 不顯示（顯示怪癖）；專案 `.opencode/plugin/` 單一檔案不載入。
 - 安裝/更新效能（2026-11-09）：`#master` 每次連網解析分支（冷 ~1.3 秒）；`#<sha>::path:` 免連網（~0.1 秒）但升級要手動換 SHA；兩者啟動速度相同。`~/.cache/opencode/npm/` 快取只累積不清理，堆多了可整個目錄刪除。
-- 待辦：真實會話 E2E——推上 GitHub 後經官方 `plugin add` 安裝，在真實聊天會話驗證命令改寫。
+- v2.4.2 再驗證（2026-12-01，二進位拆解）：升級後重做機制證據——`-NoLogo -NoProfile -NonInteractive -Command` 仍寫死（`Yge` 的 PowerShell 分支）；spawn 參數仍於 hook 之後才組裝（`Yge(yH.shell,yH.command)` → `spawner.spawn`）；主工具路徑的 hook 後回調只補環境變數、不還原 command。chat-trim-context 的成立條件（hook 介面、三事件、區塊佈局、兩句開頭字串、trigger 把同一物件原樣回傳）同樣全部成立。
+- 安裝路徑失效與修復（2026-12-01）：全域配置的 `#master::path:oc-plugins/…` 在 repo 目錄改名（oc-plugins → opencode，95c2430）之後指向不存在的路徑，兩個插件完全未載入（`opencode plugin list` 回空、chat agent 系統提示仍含環境區塊）。配置改指 `opencode/…` 後恢復（plugin list 顯示兩者，解析到 f2b30ae），`opencode reload` 後運行中的服務隨即生效。教訓：寫進配置的安裝字串不隨 repo 內目錄改名自動更新。
+- 真實會話 E2E（2026-12-01，完成 2026-11-09 的待辦）：shell 工具的實際行程命令列為 `-NoProfile -Command <794 字元前綴><原命令>`，profile 定義的函式與環境變數在工具輸出中可見；chat agent 的真實模型請求中，模型自報系統提示不含環境段落、仍含日期段落（對照組：同版本二進位、插件未載入，系統提示含環境段落）。
+- 兩個 v2.4.2 drift（2026-12-01，記錄不修）：(1) automation 執行路徑在 hook 之後把 command 還原為原始值，前綴被剝除——實測 automation 命令中 profile 定義的函式不存在，而同一服務的工具路徑命令中存在；插件層無介入面。(2) `ShellTool.prepare` 的權限評估移到 hook 之後、以改寫後的命令進行（v2.2.6 為 hook 前的原始命令）；本機以萬用 allow 為主的權限設置無可觀察影響。兩者詳 spec.md §3。
+- 再驗證路線固化（2026-12-01）：上述驗證路線寫進 spec.md §4，分四層；字面量層做成 `opencode/tests/upstream-drift/index.mjs`（5 項，隨 `npm run test:oc` 執行，升級後跑一次測試即覆蓋），其餘三層（載入檢查、拆 bundle、E2E）人工照走。
 
 ---
 

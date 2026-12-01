@@ -5,7 +5,7 @@
 	"type": "module",
 	"scripts": {
 		"test:pi": "node pi-agent/tests/native-powershell/index.mjs",
-		"test:oc": "node opencode/tests/packaging/index.mjs && node opencode/tests/chat-trim-context/index.mjs && node opencode/tests/pwsh-profile-loader/index.mjs"
+		"test:oc": "node opencode/tests/packaging/index.mjs && node opencode/tests/chat-trim-context/index.mjs && node opencode/tests/pwsh-profile-loader/index.mjs && node opencode/tests/upstream-drift/index.mjs"
 	},
 	"pi": {
 		"extensions": [

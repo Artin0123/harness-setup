@@ -160,11 +160,20 @@ OpenCode 在 `chat` 模式下，每次送給模型的請求都附帶一段環境
 
 實際效果是模型收到的系統提示不再包含環境描述：以「Here is some useful information about the environment you are running in:」或「The environment you are running in is now:」開頭的段落會被移除，系統提示的其餘部分逐字不變；第一個區塊與非文字區塊一律原樣保留。
 
-第一個區塊之所以一律保留，是因為 OpenCode v2.2.6 把模型身份描述寫在第一個區塊，而環境描述固定出現在第一個區塊後面的區塊。這個豁免條件依據的是 v2.2.6 的實際佈局，OpenCode 改版時需要重新確認。
+第一個區塊之所以一律保留，是因為 OpenCode 把模型身份描述寫在第一個區塊，而環境描述固定出現在第一個區塊後面的區塊。這個豁免條件依據的是實際佈局（v2.2.6 首驗，v2.4.2 再驗一致：首塊＝agent 系統提示、次塊＝instructions），OpenCode 改版時需要重新確認。
 
-改寫的方式是把 `event.system` 整個重新指派。條件是 OpenCode v2.2.6 在本體程式裡於 hook 執行完之後才讀取事件欄位，所以重新指派會生效；這個讀取順序由 v2.2.6 的程式碼佐證。
+改寫的方式是把 `event.system` 整個重新指派。條件是 OpenCode 在本體程式裡於 hook 執行完之後才讀取事件欄位，所以重新指派會生效；這個讀取順序由 v2.2.6 的程式碼佐證，v2.4.2 拆解二進位再驗仍然成立——hook registry 把同一個事件物件依序傳給每個 hook 之後原樣回傳，模型請求在回傳之後才讀 `system`。
 
 插件啟動時若 OpenCode 沒有提供 `ctx.session.hook` 這個註冊函式，插件就完全不註冊、不報錯、不動作。
+
+### 再驗證 v2.4.2（2026-12-01，二進位＋E2E）
+
+本機 opencode 升級到 v2.4.2 後，對二進位重新核對上述成立條件，全部不變，並以真實會話複驗：
+
+- `ctx.session.hook` 仍在；簽名新增第三個可選參數（依 providerID 過濾的 options，只影響帶 providerID 的 hook），插件以兩個參數呼叫不受影響。
+- 三個時機點仍在：主請求觸發 `context`、壓縮觸發 `compaction`、生成觸發 `generate`；`event.agent` 仍是 agent ID 字串。
+- `event.system` 仍是文字區塊陣列；環境描述改由獨立的 instruction 服務渲染，與日期（`Today's date:`）、遠端機器列表各自獨立成段、以空行相接，兩句開頭字串逐字不變。段落級清理不需要任何調整。
+- E2E：插件載入後，chat agent 的真實模型請求中，模型自報系統提示不含環境段落、仍含日期段落；對照組（同版本二進位、插件未載入）的系統提示含環境段落。
 
 ---
 
@@ -186,8 +195,8 @@ OpenCode 提供給插件的 shell 掛鉤是 `shell.create.before`：這個掛鉤
 
 - profile 出錯不影響命令：錯誤以 pwsh 原生的格式出現在輸出裡，原本的命令照常執行。
 - 同一道命令重複送達時，前綴不會疊加；四個 profile 檔全都不存在時，前綴什麼也不做。
-- OpenCode 不需要執行 shell 就能判定命令的權限，而權限判定在改寫之前就以原始命令完成，因此不受前綴影響。
-- 改寫一定生效：OpenCode v2.2.6 在 hook 執行完之後才讀取 `event.command`，hook 改過的內容就是實際執行的內容。
+- 權限評估看到的命令文本隨版本不同：v2.2.6 的掃描與權限判定在 hook 之前以原始命令完成，不受前綴影響；v2.4.2 起 `ShellTool.prepare`（權限請求的組裝與斷言）移到 hook 之後，以「前綴＋命令」評估（二進位證據）。以萬用規則為主的權限設置不受影響（本機實測命令照常執行）；對命令前綴敏感的精確規則是否仍命中由規則寫法決定，OpenCode 改版時需要重新確認。
+- 改寫一定生效：OpenCode 在 hook 執行完之後才讀取 `event.command`，hook 改過的內容就是實際執行的內容（v2.2.6 程式碼佐證；v2.4.2 再驗：spawn 參數在 hook 之後才組裝）。例外是 v2.4.2 新增的 automation 執行路徑，見「已知差異」。
 
 ### 成本
 
@@ -197,6 +206,46 @@ OpenCode 提供給插件的 shell 掛鉤是 `shell.create.before`：這個掛鉤
 
 - **profile 裡的 `exit` 會在原本的命令之前終止整個 pwsh**：前綴的 `catch` 只攔例外（`throw`），攔不到 `exit`。這個行為與手動開啟終端載入 profile 的原生語意一致，刻意不修。
 - **profile 的標準輸出會進入每一道命令的工具輸出**：profile 印出的內容（例如 oh-my-posh 的初始化訊息）會出現在每一次 shell 工具結果裡，需要與目標指令自己的輸出分辨。這同樣是原生行為，保留。
+- **automation 觸發的 shell 命令不載入 profile（v2.4.2 起）**：`Shell.create` 新增了 hook 後回調參數，automation 的執行路徑用它把 command、cwd、shell、timeout 還原成呼叫端給的原始值，前綴被剝除，因此 automation 的 shell 命令仍以 `-NoProfile` 執行。實測（v2.4.2，同一個已載入插件的服務）：工具路徑命令裡 profile 定義的函式存在，automation 命令裡同一個函式不存在。還原發生在 OpenCode 本體、在 hook 之後，插件層沒有可介入的面，不修；後果與插件出現之前的原生行為一致。
+- **權限與策略評估會看到前綴（v2.4.2 起）**：見「做法與條件」的權限條目。
+
+---
+
+## 4. OpenCode 插件的再驗證路線（升級時照走）
+
+兩個插件的成立條件是對 OpenCode 內部行為的假設，上游改版不會自動跟著驗證。這一節記錄 2026-12-01（v2.2.6 → v2.4.2）實際走過的路線，之後每次升級照走。第 1 層已自動化為 [`opencode/tests/upstream-drift/index.mjs`](../opencode/tests/upstream-drift/index.mjs) 並接進 `npm run test:oc`，升級後跑一次測試就不會漏；第 2 到 4 層人工。
+
+### 第 1 層：字面量（自動化）
+
+對機器上實際安裝的 OpenCode 二進位搜尋跨版本穩定的字面量，不依賴 minified 符號名與偏移：
+
+- 參數向量 `["-NoLogo","-NoProfile","-NonInteractive","-Command",`——還在代表問題仍在、插件仍必要；不見了（無論是拿掉 `-NoProfile` 還是整組改版）是退役條件，重新評估插件去留。
+- 兩句環境開頭字串（byte-exact，測試直接從插件原始碼取出，不重複抄寫）——OpenCode 改句子的當天就會被抓到。
+- `@opencode/PluginHooks`（hook registry 的服務識別字串）與 `"shell","create.before"`（shell hook 觸發點）——機制面的存在性指標，消失代表要進第 3 層人工重驗。
+
+每一項結果附上比對到的 OpenCode 版本；找不到已安裝的 OpenCode 時全部標 SKIP（`OC_DRIFT_ROOT` 指定 `@opencode/cli` 套件目錄），SKIP 不算通過。這幾項都是必要條件而非充分證據，通過只代表「沒有立刻斷掉的假設」。
+
+### 第 2 層：載入檢查（一行指令，抓「靜默不載入」）
+
+`opencode plugin list` 必須列出兩個插件。回空＝配置裡的安裝字串失效——repo 內目錄改名、GitHub 重定向失效都會造成這一類故障（2026-12-01 實際發生過：`oc-plugins/` 改名 `opencode/` 後配置仍指舊路徑，兩個插件靜默不載入，症狀是系統提示仍含環境區塊）。先修路徑再驗其他層；改完配置對運行中的服務跑 `opencode reload` 生效。
+
+### 第 3 層：機制證據（拆 bundle，人工）
+
+二進位內有兩份嵌入內容：低偏移區是 bytecode 字串表，高偏移區才是可讀的 minified bundle。用第 1 層的字面量錨定偏移（`rg -a --byte-offset`，同一字串出現兩次時取高偏移者），抽上下文核對：
+
+- `Shell.create`：`trigger("shell","create.before",…)` 之後才讀 `event.command`／`event.shell` 組 spawn 參數；主 shell 工具路徑的 hook 後回調不得還原 command；automation 路徑的還原行為（§3 已知差異）是否仍在。
+- `ShellTool.prepare`（權限請求組裝與斷言）的評估輸入是原始命令還是改寫後命令。
+- `PluginHooks` registry：把同一事件物件依序傳給每個 hook 後原樣回傳。
+- session hook：`context`／`compaction`／`generate` 三個觸發點仍在；`event.agent` 仍是 ID 字串；system 佈局仍是首塊＝agent 系統提示、次塊＝instructions、段落以空行相接；兩句開頭字串逐字不變。
+- 插件面：`ctx.session.hook`／`ctx.shell.hook` 沒有新增必填參數。
+
+### 第 4 層：E2E（真實會話）
+
+- 前綴可觀察：在 shell 工具命令裡跑 `[Environment]::GetCommandLineArgs()`，行程命令列應為 `-NoProfile -Command <794 字元前綴><原命令>`，且 profile 定義的函式（如 `Auto-Activate-Venv`）存在。
+- automation 對照：同一個 profile 標記在 automation shell 命令裡的結果（2026-12-01 實測為不存在，即 §3 已知差異的自動化條目）。
+- chat-trim：chat agent 的新模型請求中，模型自報系統提示不含環境段落、仍含日期段落；對照組（插件未載入）含環境段落。
+
+第 3、4 層發現的變化照 AGENTS.md 的紀律處置：條件仍在→更新本文件與 [`docs/archive/PLAN.md`](archive/PLAN.md) §9 的版本證據；條件變了→判斷插件是否仍能修復，還是記為已知差異或退役。版本證據只住在文檔：插件源碼的註解只寫機制、不寫版本號（與 pi 擴充及 chat-trim-context 的檔頭一致），再驗證只動文檔、不動插件檔案。
 
 ---
 
@@ -230,12 +279,13 @@ OpenCode 提供給插件的 shell 掛鉤是 `shell.create.before`：這個掛鉤
 - **`opencode/tests/pwsh-profile-loader/index.mjs`**（20 項檢查）：測試只看插件實際執行的結果，不看原始碼寫了什麼，分兩層進行。
   - 第一層把插件真的載入進來、執行一次 hook，觀察插件改寫了什麼：pwsh 與 powershell 的命令要加上前綴，bash 不動，命令不是字串或只有空白時不動，命令裡已經有載入程式碼時不再加一次，四個 profile 檔都會逐一確認之後才載入，其中一個載入出錯時用 pwsh 原生的錯誤格式回報，OpenCode 沒有提供這個 hook 時整個插件不動作。
   - 第二層拿改寫出來的前綴真的去執行 pwsh，證明前綴確實載入 profile 且不干擾原本的命令。「確實載入」的證據是把環境裡的 git 從 PATH 移除，再由 profile 加回來。另外確認離開碼原樣回傳、四個 profile 檔全都不存在時前綴什麼也不做、profile 出錯時錯誤以 pwsh 原生格式出現在 stderr 且命令照常執行、profile 裡定義的變數與函式在命令中都取用得到。
+- **`opencode/tests/upstream-drift/index.mjs`**（5 項檢查）：拿機器上實際安裝的 OpenCode 二進位比對跨版本穩定的字面量——參數向量（pwsh-profile-loader 的問題是否仍在；不見了是退役條件，訊息會直接說明）、兩句環境開頭字串（byte-exact，直接從插件原始碼取出比對）、`@opencode/PluginHooks` 與 `"shell","create.before"`（機制面存在性指標，消失代表需要照 §4 第 3 層人工重驗，訊息不會斷定「插件壞了」）。每一項結果附上比對到的 OpenCode 版本；找不到安裝時（`OC_DRIFT_ROOT` 指定 `@opencode/cli` 套件目錄）標記 SKIP，不算通過。這是 §4 再驗證路線的第 1 層，升級後跑一次 `npm run test:oc` 就會執行。
 
 執行現行測試：
 
 ```bash
-npm run test:pi   # pi 擴充：native-powershell（47 項）
-npm run test:oc   # OpenCode 插件：packaging（22 項）＋ chat-trim-context（30 項）＋ pwsh-profile-loader（20 項）
+npm run test:pi   # pi 擴充：native-powershell（50 項）
+npm run test:oc   # OpenCode 插件：packaging（22 項）＋ chat-trim-context（30 項）＋ pwsh-profile-loader（20 項）＋ upstream-drift（5 項）
 ```
 
 執行環境需求：Node.js 22.6 以上。測試與設置都靠 Node 內建的 TypeScript 型別剝離功能直接執行，不需要編譯。

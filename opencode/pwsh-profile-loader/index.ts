@@ -1,12 +1,13 @@
 // pwsh-profile-loader — OpenCode v2 plugin.
 //
-// Problem (v2.2.6 binary): the shell tool hardcodes the argument vector
+// Problem: the shell tool hardcodes the argument vector
 // ["-NoLogo","-NoProfile","-NonInteractive","-Command",cmd], so the user's
 // PowerShell profile never loads. The fix prefixes event.command (in
-// shell.create.before) with a four-file profile chain; the mutation is safe
-// because the spawner reads event.command only AFTER the hook (binary
-// evidence, v2.2.6). Mechanism, error behavior and cost: ../../docs/spec.md §3;
-// decision & measurement log (binary symbols, timings): ../../docs/archive/PLAN.md §9.
+// shell.create.before) with a four-file profile chain; the mutation is
+// safe because the spawner reads event.command only AFTER the hook. Mechanism,
+// error behavior, cost, version evidence and known upstream drifts:
+// ../../docs/spec.md §3; decision & measurement log (binary symbols,
+// timings): ../../docs/archive/PLAN.md §9.
 const define = <T>(plugin: T): T => plugin
 
 // The snippet must also run under Windows PowerShell 5.1 (the hook matches
