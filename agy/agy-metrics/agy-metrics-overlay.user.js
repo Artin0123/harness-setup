@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         agy-metrics Remote Control 內嵌上下文監控
 // @namespace    https://github.com/Artin0123/harness-setup
-// @version      2.4.1
-// @description  在 antigravity.google.com 對話框模型選擇器右側內嵌上下文進度環按鈕，即時顯示對話統計與雙週期 (weekly / 5h) 額度消耗，支援手機橫向滑動、動態高度貼合標題欄與區網主機 IP 連線（連接本機或區網 agy-metrics；支援跨網域 iframe 與 Google Trusted Types）。
+// @version      2.4.2
+// @description  在 antigravity.google.com 對話框模型選擇器右側內嵌上下文進度環按鈕，即時顯示對話統計與雙週期 (5h / weekly) 額度，支援手機橫向滑動、動態高度貼合標題欄與區網主機 IP 連線（連接本機或區網 agy-metrics；支援跨網域 iframe 與 Google Trusted Types）。
 // @updateURL    https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @downloadURL  https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @match        https://antigravity.google.com/*
@@ -823,7 +823,7 @@
             h('th', null, 'TPS'),
             h('th', null, '輸入 (已快取)'),
             h('th', null, '輸出'),
-            h('th', null, '請求前額度 (weekly / 5h)')
+            h('th', null, '請求前額度 (5h / weekly)')
           )
         )
       )
@@ -842,7 +842,7 @@
                 h('td', null, tr.tps ? tr.tps.toFixed(1) : '—'),
                 h('td', null, tr.totalIn != null ? `${fmtTok(tr.totalIn)} (${fmtTok(tr.cachedIn)})` : '—'),
                 h('td', null, tr.totalOut != null ? fmtTok(tr.totalOut) : '—'),
-                h('td', null, renderDeltaCell(tr.quotaWeeklyPct, tr.quota5hPct))
+                h('td', null, renderDeltaCell(tr.quota5hPct, tr.quotaWeeklyPct))
               )
             )
             : [h('tr', null, h('td', { colspan: '7' }, '尚無請求紀錄'))]

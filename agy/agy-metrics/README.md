@@ -5,8 +5,8 @@
 ## 功能特色
 
 - **自動啟停**：透過 `SessionStart` Hook 在啟動 `agy` 時靜默拉起背景後端服務（`http://127.0.0.1:47891`）；當所有 `agy.exe` 行程結束後約 1 秒優雅關閉（若當下正好有請求前額度正在查詢／重試中，則會待其完成後立即關閉，並設有 10 秒防卡死保護上限）。
-- **Remote Control 內嵌上下文監控（油猴腳本）**：內建 `agy-metrics-overlay.user.js`，直接嵌在 `antigravity.google.com` 對話框模型選擇器右側，以空心圓環呈現上下文比例；點擊展開 2×3 完整統計（模型名稱、帳號、已用上下文、上次請求、上下文上限、快取命中率；其中「帳號」直接唯讀 `agy` 原生 `log/cli-*.log` 對應最新一次請求的帳號，零額外儲存）與單一可滾動輪次明細表（欄位依序為 `執行時間`、`請求數`、`耗時`、`TPS`、`輸入 (已快取)`、`輸出`、`請求前額度 (weekly / 5h)`，附固定底端加總列與 `X 輪對話`）。
-- **雙週期請求前額度追蹤 (weekly / 5h)**：透過增量監看 `cli-*.log` 的 `SEND_USER_CASCADE_MESSAGE_LATENCY` 事件，在使用者送出請求當下即建立進行中輪次列（立即顯示 `執行時間`，模型預設對齊最近一次模型或 `Gemini`，其餘 DB 統計暫顯示 `—`），並立刻呼叫本機 Language Server RPC 服務（降級走官方 Google CloudCode PA `retrieveUserQuotaSummary` 介面）取得當下 `gemini` 與 `3p` 雙家族的 `5h / weekly` 剩餘額度快照；成功即停止不再重試，失敗才最多重試 1 次（間隔 `5s`）；待 `conversations/<cid>.db` 寫入該輪結果後自動將快照與實際模型對齊合併。底端加總列不顯示請求前額度；遇到 Token 過期（HTTP 401）時自動於背景執行 `agy models` 透過 `refresh_token` 無感換發新 Token 並重試。
+- **Remote Control 內嵌上下文監控（油猴腳本）**：內建 `agy-metrics-overlay.user.js`，直接嵌在 `antigravity.google.com` 對話框模型選擇器右側，以空心圓環呈現上下文比例；點擊展開 2×3 完整統計（模型名稱、帳號、已用上下文、上次請求、上下文上限、快取命中率；其中「帳號」直接唯讀 `agy` 原生 `log/cli-*.log` 對應最新一次請求的帳號，零額外儲存）與單一可滾動輪次明細表（欄位依序為 `執行時間`、`請求數`、`耗時`、`TPS`、`輸入 (已快取)`、`輸出`、`請求前額度 (5h / weekly)`，附固定底端加總列與 `X 輪對話`）。
+- **雙週期請求前額度追蹤 (5h / weekly)**：透過增量監看 `cli-*.log` 的 `SEND_USER_CASCADE_MESSAGE_LATENCY` 事件，在使用者送出請求當下即建立進行中輪次列（立即顯示 `執行時間`，模型預設對齊最近一次模型或 `Gemini`，其餘 DB 統計暫顯示 `—`），並立刻呼叫本機 Language Server RPC 服務（降級走官方 Google CloudCode PA `retrieveUserQuotaSummary` 介面）取得當下 `gemini` 與 `3p` 雙家族的 `5h / weekly` 剩餘額度快照；成功即停止不再重試，失敗才最多重試 1 次（間隔 `5s`）；待 `conversations/<cid>.db` 寫入該輪結果後自動將快照與實際模型對齊合併。底端加總列不顯示請求前額度；遇到 Token 過期（HTTP 401）時自動於背景執行 `agy models` 透過 `refresh_token` 無感換發新 Token 並重試。
 - **跨裝置區網／手機支援**：油猴腳本自動偵測 `127.0.0.1`，若未連線（例如手機瀏覽器）會自動顯示主機 IP 輸入框並儲存於油猴空間；對話框底部工具列支援橫向滑動，面板高度自動貼合標題欄不遮擋。
 
 ## 安裝與使用

@@ -1,6 +1,6 @@
 {
   "name": "agy-metrics",
   "displayName": "agy-metrics",
-  "version": "2.4.1",
+  "version": "2.4.2",
   "description": "Zero-dependency context, cache, and generation speed monitor for agy CLI and Remote Control."
 }
