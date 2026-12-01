@@ -26,7 +26,7 @@
 
 ### 成因
 
-pi 內建的 `createPowerShellTool` 把啟動參數寫死成一組常數（`dist/utils/shell.js` 的 `POWERSHELL_ARGS`，v1.5.2 實測；v1.6.0 重新驗證，常數內容完全相同），而且沒有任何設定可以關閉：
+pi 內建的 `createPowerShellTool` 把啟動參數寫死成一組常數（`dist/utils/shell.js` 的 `POWERSHELL_ARGS`，v1.5.2 實測；v1.6.0 重新驗證，常數內容完全相同）。v1.7.0 又重新驗證一次：執行引擎重構成 `createLocalShellOperations` 共用 `dist/core/tools/bash.js`、結束判定抽成 `dist/utils/child-process.js` 的 `waitForChildProcess`，但 `POWERSHELL_ARGS`、UTF-8 前綴、5.1 結束碼後綴與套用條件、結束寬限、逾時上限全部逐字相同，而且仍然沒有任何設定可以關閉：
 
 ```
 POWERSHELL_ARGS = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]
@@ -46,7 +46,23 @@ pi 對 shell 的啟動方式提供兩條改動路徑，都碰不到啟動參數�
 
 因此擴充採用 `pi.registerTool(createPowerShellTool(process.cwd(), { operations }))`：註冊同名工具取代內建版，pi 呼叫 `powershell` 工具時執行的是擴充的實作，pwsh 行程由擴充自己啟動。代價是內建版原本替使用者做的事情必須由擴充自己實作，因此套件入口沒有匯出的部分（本地 shell 後端、`getShellEnv`、子行程 pid 登記簿）只能自行複製或放棄，逐項後果列在「已知差異」。
 
-深層匯入 `dist/core/tools/bash.js` 的替代路線也驗證過不可行：實測得到 `ERR_PACKAGE_PATH_NOT_EXPORTED`。入口匯出的 `createLocalPowerShellOperations` 本身就會注入那組啟動參數與 UTF-8 指令，正好是要改動的內容，不能沿用。
+深層匯入 `dist/core/tools/bash.js` 的替代路線也驗證過不可行：實測得到 `ERR_PACKAGE_PATH_NOT_EXPORTED`（v1.7.0 複驗：`package.json` 的 `exports` 仍只有 `.` 與 `./rpc-entry`，結論不變）。入口匯出的 `createLocalPowerShellOperations` 本身就會注入那組啟動參數與 UTF-8 指令，正好是要改動的內容，不能沿用。
+
+### 方案評估與退役條件（v1.7.0 驗證）
+
+現行做法（整組 `operations` 替換）是在可用機制裡的最小修改面。v1.7.0 時把其他路線逐一驗證過，全部不可行或不划算：
+
+- **上游設定**：不存在。settings 的工具條目只有 `+name`/`-name`（啟用/停用）；`shellPath` 只餵給 bash 工具；`PowerShellToolOptions` 恰好三個欄位（`operations`、`exposeSessionEnvironment`、`spawnHook`），`spawnHook` 組出的 context 只有命令、工作目錄與環境變數。沒有任何一條路碰得到啟動參數。
+- **修改共享常數**：`POWERSHELL_ARGS` 沒有從套件入口匯出，`getPowerShellConfig()` 每次回傳 `args` 的複本，活的陣列引用不會流到模組外；深層匯入被 exports map 擋成 `ERR_PACKAGE_PATH_NOT_EXPORTED`。
+- **委派入口匯出的 `createLocalPowerShellOperations`**：它就是注入那組旗標的源頭（內部呼叫 `getPowerShellConfig()`，無參數可傳），委派等於把要修掉的東西請回來。
+- **仿 opencode pwsh-profile-loader 的命令前綴**：只能近似修 profile 載入，`-ExecutionPolicy Bypass` 修不到；每道命令的文字不再是使用者原文，且繼承 profile 輸出污染每次工具輸出等已記載缺點，屬於半吊子修復，不採用。
+- **全域 monkey-patch `child_process.spawn` 過濾參數**：影響整個 pi 程序的所有 spawn（bash 工具、剪貼板、套件解壓 fallback），遠超「兩個旗標」的故障範圍，違反「不做多餘修復」。
+
+真正的治本層級在上游：旗標是上游寫死的常數。v1.7.0 驗證時搜尋過上游 issue（`NoProfile`、`ExecutionPolicy`、`POWERSHELL_ARGS`、`powershell profile`），沒有相關討論；此路線不採取行動，僅記錄退役條件。下列任何一條出現時，本擴充應重新評估縮小修改面或退役，測試的三項退役檢查會在這些前提改變時失敗提醒（見測試小節）：
+
+1. 入口匯出 `POWERSHELL_ARGS`（或任何能觸及啟動參數的匯出）——屆時可改為修改共享陣列，引擎複本全部刪除；
+2. `PowerShellToolOptions` 欄位集合改變（新增 args 覆寫、`commandPrefix` 等）——屆時改用上游設定，擴充退役；
+3. exports map 開放 `./dist` 深層匯入——屆時可深層匯入 `dist/utils/shell.js` 修改入口模組圖那份陣列實體，並註冊使用內建 `operations` 的工具（修改的是入口模組圖的實體，但擴充註冊的工具本來就是由入口模組圖建立的，因此有效）。
 
 ### 保留 UTF-8 指令與 `-NonInteractive`
 
@@ -114,7 +130,7 @@ pi 1.5.1 起的內建版（本機對 1.5.2 實測；1.5.0 的 tarball 沒有這�
 | exec 的驗證順序、錯誤訊息、結束判定寫法 | 照內建版重寫 | 會。訊息或順序改變時擴充不會跟上，但這類差異大多只影響文字 | 沒有專門的上游比對；測試自己的斷言（逾時上限訊息、找不到工作目錄的訊息、取消與工作目錄的優先序）會在訊息或順序改變時失敗 |
 | 工具註冊的方式（`createPowerShellTool(cwd, { operations })` 是否採用傳入的 `operations`） | 呼叫內建工廠 | 會。若 pi 不再採用傳入的 `operations`，覆蓋會無聲失效，兩個旗標回到命令列 | 測試用 pi 自己的工廠建立真的工具物件，執行一道命令後檢查命令列裡沒有那兩個旗標 |
 
-比對用的 pi 從四個地方找：環境變數 `NPS_PI_ROOT`、`npm` 的 global prefix（在 `npm run` 之下由 `npm_config_global_prefix` 提供，另外試 `%APPDATA%\npm`）、Node 執行檔往上四層的 `node_modules` 與 `bin\node_modules`、專案自己的 `node_modules`。擴充本身沒有為了比對而增加執行期檢查；比對全部在測試裡，所以升級後必須跑一次測試才會知道有沒有失步。
+比對用的 pi 從四個地方找：環境變數 `NPS_PI_ROOT`、`npm` 的 global prefix（在 `npm run` 之下由 `npm_config_global_prefix` 提供，另外試 `%APPDATA%\npm`）、Node 執行檔往上四層的 `node_modules` 與 `bin\node_modules`、專案自己的 `node_modules`。搜尋只認根目錄有 `package.json` 的套件目錄：`@earendil-works` 之下的 `.pi-coding-agent-*` npm 暫存目錄不含 `pi-coding-agent/package.json`，不會誤中。本機實際執行的 host 是 pi-web 的巢狀依賴（scoop 的 nodejs 全域 `node_modules\@agegr\pi-web\node_modules\@earendil-works\pi-coding-agent`，v1.7.0 驗證時由 Node 執行檔位置往上搜尋找到，並逐一確認暫存目錄不含套件本體）。擴充本身沒有為了比對而增加執行期檢查；比對全部在測試裡，所以升級後必須跑一次測試才會知道有沒有失步。
 
 這些比對失敗只代表「repo 裡的複本與機器上安裝的 pi 不一致」，不代表當下的 PowerShell 輸出錯了。實例：故意讓前綴字串多一個空白後跑測試，字碼頁仍然是 65001、中文輸出仍然正確，而字串比對仍然失敗。因此失敗訊息不會斷定「工具壞了」，只會指出哪一項不一致、以及是跟哪個版本比的。
 
@@ -190,7 +206,7 @@ OpenCode 提供給插件的 shell 掛鉤是 `shell.create.before`：這個掛鉤
 
 ## 現行設置測試
 
-- **`pi-agent/tests/native-powershell/index.mjs`**（47 項檢查）：測試直接執行真的 pwsh，觀察 pwsh 實際如何被啟動、如何結束，不檢查原始碼寫了什麼。確認的項目如下：
+- **`pi-agent/tests/native-powershell/index.mjs`**（50 項檢查）：測試直接執行真的 pwsh，觀察 pwsh 實際如何被啟動、如何結束，不檢查原始碼寫了什麼。確認的項目如下：
   - 啟動參數：`-NonInteractive` 與那段 UTF-8 指令都在，`-NoProfile`、`-ExecutionPolicy`、`Bypass` 都不在；命令列與「直接用同樣參數啟動 pwsh」的結果一致。
   - 參數過濾的單元檢查：從內建版的五個參數過濾後只剩 `-NonInteractive -Command`；擴充不認得的參數照樣保留。這兩項不需要 pwsh，任何機器都會執行。
   - 命令的離開碼原樣回傳；呼叫端提供的 `env` 會傳進子行程。
@@ -200,7 +216,7 @@ OpenCode 提供給插件的 shell 掛鉤是 `shell.create.before`：這個掛鉤
   - 包裝檢查：`pi.extensions` 指向的檔案存在，而且 `package.json` 沒有任何依賴欄位，安裝時不會額外下載套件。
   - 編碼：字碼頁是 65001，中文輸出正確。這兩項看的是那段 UTF-8 指令的效果，不依賴 profile，因此不需要環境前提。
   - Windows PowerShell 5.1（機上有 5.1 時執行，沒有則 SKIP）：重導向原生 stderr 且原生結束 0 的命令回報離開碼 0（後綴的效果）；明確的 `exit 2` 不被後綴覆蓋。
-  - 上游比對：拿機器上實際安裝的 pi 比對擴充複製的內容。執行面的一項用 pi 自己的 `createPowerShellTool` 建立真的工具物件、執行真實命令，確認子行程的命令列裡沒有那兩個旗標、字碼頁是 65001、非 ASCII 輸出原樣返回、非零離開碼照實回報；文字面則直接讀 pi 的 `dist`，比對 `POWERSHELL_ARGS`（包含結尾是不是 `-Command`）、`UTF8_OUTPUT_PREFIX`、`WINDOWS_POWERSHELL_EXIT_SUFFIX`、`EXIT_STDIO_GRACE_MS`、`MAX_TIMEOUT_MS` 與擴充的複本是否一致。比對會在每一項結果裡附上 pi 的版本；找不到 pi 套件時（可用 `NPS_PI_ROOT` 指定）這些項目標記 SKIP。
+  - 上游比對：拿機器上實際安裝的 pi 比對擴充複製的內容。執行面的一項用 pi 自己的 `createPowerShellTool` 建立真的工具物件、執行真實命令，確認子行程的命令列裡沒有那兩個旗標、字碼頁是 65001、非 ASCII 輸出原樣返回、非零離開碼照實回報；文字面則直接讀 pi 的 `dist`，比對 `POWERSHELL_ARGS`（包含結尾是不是 `-Command`）、`UTF8_OUTPUT_PREFIX`、`WINDOWS_POWERSHELL_EXIT_SUFFIX`、`EXIT_STDIO_GRACE_MS`、`MAX_TIMEOUT_MS` 與擴充的複本是否一致。比對會在每一項結果裡附上 pi 的版本；找不到 pi 套件時（可用 `NPS_PI_ROOT` 指定）這些項目標記 SKIP。另外三項是退役條件檢查（見「方案評估與退役條件」）：入口匯出不得出現 `POWERSHELL_ARGS`、`PowerShellToolOptions` 的欄位集合仍是 `operations`/`exposeSessionEnvironment`/`spawnHook` 三個、exports map 不得開放 `./dist` 深層匯入；任何一項失敗代表上游出現了更小的修改面，應重新評估縮小或退役擴充，失敗訊息會直接說明這一點。
   - 沒有安裝 PowerShell 時，工具仍會註冊，`exec` 以內建版的錯誤訊息失敗。
   - 找不到任何 PowerShell 執行檔時，所有需要真的執行 pwsh 的項目一律標記 SKIP。輸出會分開統計 `passed`、`skipped`、`failed` 三個數字，跳過的項目不會被算成通過。
 - **`opencode/tests/packaging/index.mjs`**（22 項檢查）：發布前的完整性檢查，分成 `package.json` 與插件程式碼兩個部分。

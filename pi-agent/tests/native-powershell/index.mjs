@@ -100,6 +100,9 @@ const DRIFT_LABELS = [
   'the 5.1 exit-code suffix copy still matches the host',
   'the settlement grace copy still matches the host',
   'the timeout bound copy still matches the host',
+  'the entry still exports nothing that reaches the startup arguments',
+  'PowerShellToolOptions still opens exactly the three assumed fields',
+  'the package exports map still blocks deep imports of dist',
 ];
 
 const LIVE_LABELS = [
@@ -390,6 +393,31 @@ try {
       `D: ${DRIFT_LABELS[11]} (${at})`,
       hostMax > 0 && hostMax === moduleMax,
       JSON.stringify({ host: hostMax, module: moduleMax }),
+    );
+
+    // Retirement conditions: the replacement approach rests on "no smaller change surface exists".
+    // When any premise below breaks, the host has opened a better seam (configurable args, a shared
+    // mutable constant, deep imports) and this extension should shrink or retire; these checks
+    // fail loudly so the re-evaluation cannot be missed after an upgrade.
+    const hostIndexSrc = readFileSync(join(hostPkgDir, 'dist', 'index.js'), 'utf8');
+    check(
+      `D: ${DRIFT_LABELS[12]} (${at})`,
+      !/export[^;]*POWERSHELL_ARGS/.test(hostIndexSrc),
+      'the entry exports POWERSHELL_ARGS: a smaller change surface exists, re-evaluate (or retire)',
+    );
+    const hostOptionsLine = (readFileSync(join(hostPkgDir, 'dist', 'core', 'tools', 'powershell.d.ts'), 'utf8')
+      .match(/export interface PowerShellToolOptions[^\n]*/) ?? [])[0] ?? '';
+    const optionFields = [...hostOptionsLine.matchAll(/"([^"]+)"/g)].map(match => match[1]);
+    check(
+      `D: ${DRIFT_LABELS[13]} (${at})`,
+      optionFields.length === 3 && ['operations', 'exposeSessionEnvironment', 'spawnHook'].every(field => optionFields.includes(field)),
+      hostOptionsLine.trim() || '(PowerShellToolOptions declaration reshaped; re-verify the reachable options)',
+    );
+    const hostExportPaths = Object.keys(JSON.parse(readFileSync(join(hostPkgDir, 'package.json'), 'utf8')).exports ?? {});
+    check(
+      `D: ${DRIFT_LABELS[14]} (${at})`,
+      hostExportPaths.every(entry => !entry.startsWith('./dist')),
+      JSON.stringify(hostExportPaths),
     );
   } else {
     for (const label of DRIFT_LABELS) skip(`D: ${label}`, 'no installed pi package found (set NPS_PI_ROOT)');
