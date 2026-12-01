@@ -1034,7 +1034,7 @@ class QuotaTracker:
         conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=2.0)
         try:
             rows = conn.execute(
-                "SELECT id, turn_time, expected_turn_no, turn_no, quotas_json FROM turn_quotas WHERE conversation_id = ? ORDER BY ts ASC, id ASC",
+                "SELECT id, ts, turn_time, expected_turn_no, turn_no, quotas_json FROM turn_quotas WHERE conversation_id = ? ORDER BY ts ASC, id ASC",
                 (cid,),
             ).fetchall()
         finally:
@@ -1047,25 +1047,43 @@ class QuotaTracker:
         db_turns_asc = sorted(db_turns_desc, key=lambda t: t.get("turnNo", 0))
         bound: dict[int, dict] = {}
         unbound: list[tuple] = []
-        for row_id, ttime, exp_no, turn_no, qjson in rows:
+        max_bound_id = 0
+        for row_id, rts, ttime, exp_no, turn_no, qjson in rows:
             qmap = json.loads(qjson) if qjson else {}
             if turn_no is not None:
-                bound[int(turn_no)] = qmap
+                if int(turn_no) > 0:
+                    bound[int(turn_no)] = qmap
+                max_bound_id = max(max_bound_id, int(row_id))
             else:
-                unbound.append((int(row_id), ttime, int(exp_no), qmap))
+                unbound.append((int(row_id), float(rts), ttime, int(exp_no), qmap))
 
+        available_turns = [t for t in db_turns_asc if int(t.get("turnNo", 0)) not in bound]
         newly_bound: list[tuple[int, int]] = []
-        still_pending: list[tuple] = []
-        for item in unbound:
-            row_id, ttime, exp_no, qmap = item
-            matched = next(
-                (t for t in db_turns_asc if t.get("turnNo", 0) >= exp_no and int(t["turnNo"]) not in bound),
+        matched_ids: set[int] = set()
+        for t in available_turns:
+            tno = int(t["turnNo"])
+            ttime_db = t.get("time") or ""
+            # Prefer exact timestamp match (handles cancelled/empty prior turns), then oldest eligible
+            cand = next(
+                (item for item in unbound if item[0] not in matched_ids and item[2] == ttime_db),
+                None,
+            ) or next(
+                (item for item in unbound if item[0] not in matched_ids and item[3] <= tno),
                 None,
             )
-            if matched is not None:
-                tno = int(matched["turnNo"])
-                bound[tno] = qmap
-                newly_bound.append((tno, row_id))
+            if cand is not None:
+                bound[tno] = cand[4]
+                matched_ids.add(cand[0])
+                newly_bound.append((tno, cand[0]))
+                max_bound_id = max(max_bound_id, cand[0])
+
+        still_pending: list[tuple] = []
+        for item in unbound:
+            if item[0] in matched_ids:
+                continue
+            if item[0] < max_bound_id:
+                # An older pending row skipped by a newer bound turn (cancelled/empty turn)
+                newly_bound.append((-1, item[0]))
             else:
                 still_pending.append(item)
 
@@ -1087,10 +1105,10 @@ class QuotaTracker:
 
         base_model = ((metrics or {}).get("latest") or {}).get("model") or "Gemini"
         turns_out: list[dict] = []
-        for _, ttime, exp_no, qmap in reversed(still_pending):
+        for _, _, ttime, exp_no, qmap in reversed(still_pending):
             q5h, qwk = _pcts(qmap, base_model)
             turns_out.append({
-                "turnNo": exp_no, "pending": True, "requestCount": None,
+                "turnNo": exp_no, "pending": True, "requestCount": 1,
                 "durSum": None, "tps": None, "cachedIn": None, "totalIn": None,
                 "totalOut": None, "time": ttime, "quota5hPct": q5h, "quotaWeeklyPct": qwk,
             })
@@ -1101,8 +1119,9 @@ class QuotaTracker:
                 t_obj["quota5hPct"], t_obj["quotaWeeklyPct"] = _pcts(qmap, t.get("model") or base_model)
             turns_out.append(t_obj)
 
+        pending_mtime = int(still_pending[-1][1] * 1000) if still_pending else int(time.time() * 1000)
         out = dict(metrics) if metrics else {
-            "id": cid, "latest": None, "totals": None, "turns": [], "mtimeMs": int(time.time() * 1000),
+            "id": cid, "latest": None, "totals": None, "turns": [], "mtimeMs": pending_mtime,
         }
         if still_pending and not out.get("latest"):
             out["latest"] = {"model": "Gemini"}

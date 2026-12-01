@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         agy-metrics Remote Control 內嵌上下文監控
 // @namespace    https://github.com/Artin0123/harness-setup
-// @version      2.4.0
+// @version      2.4.1
 // @description  在 antigravity.google.com 對話框模型選擇器右側內嵌上下文進度環按鈕，即時顯示對話統計與雙週期 (weekly / 5h) 額度消耗，支援手機橫向滑動、動態高度貼合標題欄與區網主機 IP 連線（連接本機或區網 agy-metrics；支援跨網域 iframe 與 Google Trusted Types）。
 // @updateURL    https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @downloadURL  https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
@@ -33,7 +33,7 @@
     document.addEventListener('pointerdown', () => {
       for (const f of document.querySelectorAll('iframe')) {
         if (typeof f.src === 'string' && f.src.startsWith(IFRAME_ORIGIN)) {
-          try { f.contentWindow?.postMessage({ type: 'agy-metrics:outside-click' }, IFRAME_ORIGIN); } catch {}
+          try { f.contentWindow?.postMessage({ type: 'agy-metrics:outside-click' }, IFRAME_ORIGIN); } catch { }
         }
       }
     }, true);
@@ -61,7 +61,7 @@
     try { return String(GM_getValue(key, fallback) ?? fallback); } catch { return fallback; }
   };
   const storeSet = (key, val) => {
-    try { GM_setValue(key, val); } catch {}
+    try { GM_setValue(key, val); } catch { }
   };
 
   const normalizeHostToBase = (raw) => {
@@ -297,13 +297,13 @@
     .table-body tbody tr:last-child td { border-bottom: none; }
     .table-foot td { font-weight: 700; color: #f1f5f9; }
 
-    col:nth-child(1) { width: 9%; }
-    col:nth-child(2) { width: 11%; }
-    col:nth-child(3) { width: 9%; }
-    col:nth-child(4) { width: 21%; }
-    col:nth-child(5) { width: 10%; }
-    col:nth-child(6) { width: 24%; }
-    col:nth-child(7) { width: 16%; }
+    col:nth-child(1) { width: 14%; }
+    col:nth-child(2) { width: 9%; }
+    col:nth-child(3) { width: 12%; }
+    col:nth-child(4) { width: 9%; }
+    col:nth-child(5) { width: 20%; }
+    col:nth-child(6) { width: 12%; }
+    col:nth-child(7) { width: 24%; }
 
     .host-box {
       background: #171a23;
@@ -835,20 +835,23 @@
         h('tbody', null,
           turns.length
             ? turns.map((tr) =>
-                h('tr', null,
-                  h('td', null, tr.time || '—'),
-                  h('td', null, tr.requestCount != null ? String(tr.requestCount) : '…'),
-                  h('td', null, tr.durSum != null ? fmtSec(tr.durSum) : '—'),
-                  h('td', null, tr.tps ? tr.tps.toFixed(1) : '—'),
-                  h('td', null, tr.totalIn != null ? `${fmtTok(tr.totalIn)} (${fmtTok(tr.cachedIn)})` : '—'),
-                  h('td', null, tr.totalOut != null ? fmtTok(tr.totalOut) : '—'),
-                  h('td', null, renderDeltaCell(tr.quotaWeeklyPct, tr.quota5hPct))
-                )
+              h('tr', null,
+                h('td', null, tr.time || '—'),
+                h('td', null, tr.requestCount != null ? String(tr.requestCount) : '…'),
+                h('td', null, tr.durSum != null ? fmtSec(tr.durSum) : '—'),
+                h('td', null, tr.tps ? tr.tps.toFixed(1) : '—'),
+                h('td', null, tr.totalIn != null ? `${fmtTok(tr.totalIn)} (${fmtTok(tr.cachedIn)})` : '—'),
+                h('td', null, tr.totalOut != null ? fmtTok(tr.totalOut) : '—'),
+                h('td', null, renderDeltaCell(tr.quotaWeeklyPct, tr.quota5hPct))
               )
+            )
             : [h('tr', null, h('td', { colspan: '7' }, '尚無請求紀錄'))]
         )
       )
     );
+
+    const totalRequestsCount = (t ? t.requests : 0)
+      + turns.filter((tr) => tr.pending).reduce((s, tr) => s + (tr.requestCount || 0), 0);
 
     const tableFoot = h('div', { className: 'table-foot' },
       h('table', null,
@@ -856,7 +859,7 @@
         h('tbody', null,
           h('tr', null,
             h('td', null, `${turns.length} 輪對話`),
-            h('td', null, t ? String(t.requests) : '0'),
+            h('td', null, String(totalRequestsCount)),
             h('td', null, t ? fmtSec(t.durSum) : '—'),
             h('td', null, t && t.tps ? t.tps.toFixed(1) : '—'),
             h('td', null, t ? `${fmtTok(t.totalIn)} (${fmtTok(t.cachedIn)})` : '—'),

@@ -306,12 +306,13 @@ class TestServerCore(unittest.TestCase):
                  mock.patch.object(qt, "_fetch_buckets", return_value=buckets):
                 self.assertTrue(qt.fetch_for_pending(row_id))
 
-            # Before DB writes: pending row appears with default Gemini model & gemini quota
+            # Before DB writes: pending row appears with default Gemini model, requestCount=1, & gemini quota
             pending_res = qt.resolve_and_attach_turns(cid, None)
             self.assertEqual(pending_res["latest"]["model"], "Gemini")
+            self.assertEqual(pending_res["mtimeMs"], int(self.T0 * 1000))
             self.assertEqual(len(pending_res["turns"]), 1)
             self.assertTrue(pending_res["turns"][0]["pending"])
-            self.assertIsNone(pending_res["turns"][0]["requestCount"])
+            self.assertEqual(pending_res["turns"][0]["requestCount"], 1)
             self.assertAlmostEqual(pending_res["turns"][0]["quota5hPct"], 92.0, places=4)
             self.assertAlmostEqual(pending_res["turns"][0]["quotaWeeklyPct"], 85.0, places=4)
 
@@ -353,8 +354,41 @@ class TestServerCore(unittest.TestCase):
             res = qt.resolve_and_attach_turns(cid, db_metrics)
             self.assertEqual(len(res["turns"]), 2)
             self.assertTrue(res["turns"][0]["pending"])
+            self.assertEqual(res["turns"][0]["requestCount"], 1)
             self.assertAlmostEqual(res["turns"][0]["quota5hPct"], 42.0, places=4)
             self.assertAlmostEqual(res["turns"][0]["quotaWeeklyPct"], 88.0, places=4)
+
+    def test_cancelled_pending_turn_does_not_misalign_or_stick(self):
+        with tempfile.TemporaryDirectory() as td:
+            qt = server.QuotaTracker(Path(td) / "quota.db")
+            cid = "c0000000-0000-0000-0000-000000000004"
+            with mock.patch.object(server, "inspect_conversation", return_value=None):
+                r_cancelled = qt.record_pending_turn(cid, self.T0, "12/01 14:00")
+                r_real = qt.record_pending_turn(cid, self.T0 + 300, "12/01 14:05")
+
+            b_cancelled = {"gemini-5h": {"remainingFraction": 0.90, "resetTime": ""}, "gemini-weekly": {"remainingFraction": 0.90, "resetTime": ""}}
+            b_real = {"gemini-5h": {"remainingFraction": 0.77, "resetTime": ""}, "gemini-weekly": {"remainingFraction": 0.88, "resetTime": ""}}
+            with mock.patch.object(server, "read_oauth_token", return_value=("tok", "", "u@test")):
+                with mock.patch.object(qt, "_fetch_buckets", return_value=b_cancelled):
+                    self.assertTrue(qt.fetch_for_pending(r_cancelled))
+                with mock.patch.object(qt, "_fetch_buckets", return_value=b_real):
+                    self.assertTrue(qt.fetch_for_pending(r_real))
+
+            db_metrics = {
+                "id": cid,
+                "latest": {"model": "Gemini 4 Hydrogen (Medium)"},
+                "totals": {"requests": 2},
+                "turns": [{"turnNo": 1, "requestCount": 2, "startReq": 1, "endReq": 2, "model": "Gemini 4 Hydrogen (Medium)", "time": "12/01 14:05"}],
+            }
+            res = qt.resolve_and_attach_turns(cid, db_metrics)
+            self.assertEqual(len(res["turns"]), 1)
+            self.assertNotIn("pending", res["turns"][0])
+            self.assertAlmostEqual(res["turns"][0]["quota5hPct"], 77.0, places=4)
+            self.assertAlmostEqual(res["turns"][0]["quotaWeeklyPct"], 88.0, places=4)
+            # Subsequent calls keep the exact same clean state
+            res2 = qt.resolve_and_attach_turns(cid, db_metrics)
+            self.assertEqual(len(res2["turns"]), 1)
+            self.assertAlmostEqual(res2["turns"][0]["quota5hPct"], 77.0, places=4)
 
     def test_quota_retry_config_and_failure_stops_cleanly(self):
         self.assertEqual(server.QUOTA_RETRY_DELAYS_SEC, (5.0,))
