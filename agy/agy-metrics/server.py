@@ -26,23 +26,13 @@ QUOTA_DB_PATH = PLUGIN_DATA_DIR / "agy_metrics_quota.db"
 CLOUDCODE_BASE = "https://daily-cloudcode-pa.googleapis.com"
 USER_AGENT = "antigravity/1.5.20"
 
-# Quota accounting constants
-QUOTA_WINDOWS = {
-    "5h": 5 * 3600,
-    "weekly": 7 * 24 * 3600,
-}  # window name -> length in seconds
-WINDOW_ROLLOVER_SEC = (
-    3600.0  # a resetTime shift larger than this means the quota window was replaced
-)
-WINDOW_START_SLACK_SEC = (
-    60.0  # tolerance when deciding that a new window began after the previous poll
-)
-QUOTA_POLL_BACKOFF_SEC = (
-    6.0,
-    4.0,
-    4.0,
-    6.0,
-)  # poll at +6s, then every 3s up to 20s total
+# Quota snapshot constants
+QUOTA_WINDOWS = ("5h", "weekly")
+WATCHER_POLL_INTERVAL_SEC = 0.5
+AUTH_CHECK_INTERVAL_SEC = 3.0
+QUOTA_RETRY_DELAYS_SEC = (5.0,)  # max 1 retry, 5s interval
+_CASCADE_SEND_RE = re.compile(r"cascade_id:([A-Za-z0-9_-]{8,64})\b")
+_LOG_TS_RE = re.compile(r"^[IWEF](\d{2})(\d{2}) (\d{2}:\d{2})")
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +223,7 @@ def group_by_turns(
                 "requestCount": len(requests),
                 "startReq": 1,
                 "endReq": len(requests),
+                "model": requests[-1].get("model", ""),
                 **aggregate_requests(requests),
                 "time": "—",
             }
@@ -266,6 +257,7 @@ def group_by_turns(
                 "requestCount": len(reqs),
                 "startReq": start_req,
                 "endReq": cum_reqs,
+                "model": reqs[-1].get("model", ""),
                 **aggregate_requests(reqs),
                 "time": user_steps[i][1],
             }
@@ -733,39 +725,62 @@ def parse_quota_groups(groups: list | None) -> dict[str, dict]:
     return out
 
 
-def is_new_window(prev: dict, reset_ts: float) -> bool:
-    """resetTime moved by more than an hour (either direction): the quota window was replaced."""
-    return (
-        prev["resetTs"] > 0
-        and reset_ts > 0
-        and abs(reset_ts - prev["resetTs"]) > WINDOW_ROLLOVER_SEC
-    )
+class CliLogTailer:
+    """Incrementally tails agy cli-*.log files for SEND_USER_CASCADE_MESSAGE_LATENCY events."""
 
+    def __init__(self, log_dir: Path | None = None):
+        self.log_dir = log_dir
+        self._offsets: dict[Path, int] = {}
 
-def window_usage(window: str, prev: dict, fraction: float, reset_ts: float) -> float:
-    """Quota fraction consumed since the previous poll of one bucket.
+    def _dir(self) -> Path:
+        return self.log_dir or (BASE_DIR / "log")
 
-    prev["fraction"] is the lowest remaining fraction seen in the current window. The API sometimes
-    flips between two slightly different values, so a rise is noise: only going below that lowest
-    value counts as consumption (35% -> 36% -> 34% consumes 1%; 99.0% -> 99.9% -> 99.0% consumes 0).
+    def seed_existing(self) -> None:
+        """Seek existing cli-*.log files to EOF so historical sessions are not re-triggered."""
+        directory = self._dir()
+        if not directory.is_dir():
+            return
+        for p in sorted(directory.glob("cli-*.log"), key=lambda x: x.name, reverse=True)[:10]:
+            try:
+                self._offsets[p] = p.stat().st_size
+            except OSError:
+                pass
 
-    When the window was replaced the old window's leftover is unknowable and ignored. The new
-    window's usage (1 - remaining) counts only if it provably began after the previous poll
-    (start = resetTime - length); otherwise nothing is counted.
-    e.g. 37% -> 35% -> 100% -> 97% consumes 2% + 0% + 3% = 5%.
-    """
-    if is_new_window(prev, reset_ts):
-        if (
-            reset_ts - QUOTA_WINDOWS[window]
-            >= prev["polledAt"] - WINDOW_START_SLACK_SEC
-        ):
-            return max(0.0, 1.0 - fraction)
-        return 0.0
-    return max(0.0, prev["fraction"] - fraction)
+    def poll_events(self) -> list[tuple[str, float, str]]:
+        """Return [(cid, ts, 'MM/DD HH:MM')] for newly appended user message send events."""
+        directory = self._dir()
+        if not directory.is_dir():
+            return []
+        events: list[tuple[str, float, str]] = []
+        now = time.time()
+        fallback_str = datetime.fromtimestamp(now).strftime("%m/%d %H:%M")
+        for p in reversed(sorted(directory.glob("cli-*.log"), key=lambda x: x.name, reverse=True)[:5]):
+            try:
+                size = p.stat().st_size
+                prev = self._offsets.get(p, 0)
+                if size < prev:
+                    prev = 0
+                if size == prev:
+                    continue
+                with p.open("rb") as f:
+                    f.seek(prev)
+                    chunk = f.read(size - prev)
+                self._offsets[p] = size
+            except OSError:
+                continue
+            for line in chunk.decode("utf-8", errors="ignore").splitlines():
+                if "SEND_USER_CASCADE_MESSAGE_LATENCY" not in line:
+                    continue
+                m = _CASCADE_SEND_RE.search(line)
+                if m:
+                    tm = _LOG_TS_RE.match(line)
+                    tstr = f"{tm.group(1)}/{tm.group(2)} {tm.group(3)}" if tm else fallback_str
+                    events.append((m.group(1).lower(), now, tstr))
+        return events
 
 
 class QuotaTracker:
-    """Event-driven direct v1internal quota fetcher & per-conversation usage tracker."""
+    """Event-driven pre-request quota snapshot fetcher & per-turn tracker."""
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
@@ -777,16 +792,7 @@ class QuotaTracker:
         self._last_email: str | None = None
         self._error: str | None = None
         self._version: int = 0
-        self._drop_version: int = 0
-
-        # conversation id -> last seen request count (detects new requests)
-        self._conv_requests: dict[str, int] = {}
-        # Latest conversation activity that quota drops are charged to:
-        # {"cid", "reqCount", "family"}
-        self._active: dict | None = None
-        # bucket key -> {"fraction", "resetTs", "polledAt"} from the previous poll
-        self._baseline: dict[str, dict] = {}
-
+        self._in_flight: bool = False
         self._init_db()
 
     def _init_db(self) -> None:
@@ -794,19 +800,23 @@ class QuotaTracker:
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
-            # One row per observed quota drop, charged to a conversation's request.
+            conn.execute("DROP TABLE IF EXISTS quota_usage")
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(turn_quotas)").fetchall()}
+            if cols and "quotas_json" not in cols:
+                conn.execute("DROP TABLE turn_quotas")
             conn.execute("""
-                CREATE TABLE IF NOT EXISTS quota_usage (
+                CREATE TABLE IF NOT EXISTS turn_quotas (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts REAL NOT NULL,
                     conversation_id TEXT NOT NULL,
-                    window TEXT NOT NULL,
-                    req_count INTEGER NOT NULL,
-                    used_fraction REAL NOT NULL
+                    turn_time TEXT NOT NULL,
+                    expected_turn_no INTEGER NOT NULL,
+                    turn_no INTEGER,
+                    quotas_json TEXT
                 )
                 """)
             conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_qu_conv ON quota_usage(conversation_id)"
+                "CREATE INDEX IF NOT EXISTS idx_tq_conv ON turn_quotas(conversation_id)"
             )
             conn.commit()
         finally:
@@ -826,30 +836,13 @@ class QuotaTracker:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def record_conversation_activity(self, cid: str) -> bool:
-        """Note a conversation's latest request count. Returns True if new requests appeared,
-        in which case later quota drops are charged to that conversation's newest request.
-        A conversation never seen before counts from zero, so its very first request is charged.
-        """
-        if not cid:
-            return False
-        info = inspect_conversation(cid)
-        if not info or not info.get("totals") or not info.get("latest"):
-            return False
-        requests = info["totals"]["requests"]
-        family = model_family(info["latest"].get("model", ""))
+    def set_in_flight(self, val: bool) -> None:
         with self._lock:
-            prev = self._conv_requests.get(cid, 0)
-            self._conv_requests[cid] = requests
-            if requests <= prev:
-                return False
-            self._active = {"cid": cid, "reqCount": requests, "family": family}
-            return True
+            self._in_flight = val
 
-    def clear_active(self) -> None:
-        """Stop attributing future quota drops once the current request's polling finishes."""
+    def has_in_flight(self) -> bool:
         with self._lock:
-            self._active = None
+            return self._in_flight
 
     def has_auth_change(self) -> bool:
         with self._lock:
@@ -887,12 +880,10 @@ class QuotaTracker:
             return None
 
     def _fetch_buckets(self, token: str) -> dict[str, dict]:
-        # 1. Prefer the local Language Server (fast, complete dual-window data)
         buckets = self._fetch_buckets_from_ls() or {}
         if len(buckets) == 4:
             return buckets
 
-        # 2. Fill the gaps from Google Cloud Code retrieveUserQuotaSummary
         try:
             summary = self._post_v1("/v1internal:retrieveUserQuotaSummary", token, {})
             for key, val in parse_quota_groups(summary.get("groups")).items():
@@ -910,7 +901,6 @@ class QuotaTracker:
     ) -> tuple[str | None, str | None, str | None]:
         """Auto-refresh expired OAuth token via `agy models` (rate-limited to once per 60s)."""
         with self._cli_refresh_lock:
-            # Check if another thread or agy already refreshed the token
             tok, exp, email = read_oauth_token()
             if tok and tok != stale_token:
                 return (tok, exp, email)
@@ -925,39 +915,41 @@ class QuotaTracker:
                 return (tok, exp, email)
             return (None, None, None)
 
-    def refresh(self, force: bool = False, min_interval: float = 2.0) -> bool:
+    def _fetch_snapshot(
+        self, force: bool = False, min_interval: float = 0.0, bypass_cooldown: bool = False
+    ) -> dict[str, dict] | None:
         now = time.time()
-        token, expiry, email = read_oauth_token()
+        token, _, email = read_oauth_token()
         with self._lock:
             token_changed = bool(token and token != self._last_token)
             curr_email = _norm_email(email)
             prev_email = _norm_email(self._last_email)
             email_changed = bool(curr_email and prev_email and curr_email != prev_email)
-            cooldown = 2.0 if force else min_interval
+            cooldown = 0.0 if bypass_cooldown else (2.0 if force else min_interval)
             if (
                 not token_changed
                 and not email_changed
+                and cooldown > 0.0
                 and (now - self._last_fetch_ts < cooldown)
             ):
-                return False
+                return None
             self._last_fetch_ts = now
             self._last_token = token
 
         if not token:
             with self._lock:
                 self._error = "找不到 OAuth Token（請先啟動 agy 登入）"
-            return False
+            return None
 
         buckets: dict[str, dict] = {}
         err_msg: str | None = None
-
         try:
             buckets = self._fetch_buckets(token)
         except urllib.error.HTTPError as e:
             if e.code == 401:
-                new_tok, new_exp, new_email = self._try_cli_refresh_token(token)
+                new_tok, _, new_email = self._try_cli_refresh_token(token)
                 if new_tok:
-                    token, expiry, email = new_tok, new_exp, new_email
+                    token, email = new_tok, new_email
                     with self._lock:
                         self._last_token = token
                     try:
@@ -976,79 +968,146 @@ class QuotaTracker:
         if err_msg:
             with self._lock:
                 self._error = err_msg
-            return False
+            return None
 
         with self._lock:
             self._error = None
-            self._version += 1
             curr_email = _norm_email(email)
-            prev_email = _norm_email(self._last_email)
-            account_switched = bool(
-                curr_email and prev_email and curr_email != prev_email
-            )
             if curr_email:
                 self._last_email = curr_email
-            if account_switched:
-                # Another account has unrelated quota: restart every baseline, charge nothing.
-                self._conv_requests.clear()
-                self._active = None
-                self._baseline = {}
-            rows = self._apply_poll(buckets, time.time())
-            if {"5h", "weekly"}.issubset({r[2] for r in rows}):
-                self._drop_version = self._version
+        return buckets
 
-        if rows:
-            conn = sqlite3.connect(self.db_path, timeout=5.0)
-            try:
-                conn.executemany(
-                    "INSERT INTO quota_usage (ts, conversation_id, window, req_count, used_fraction) VALUES (?, ?, ?, ?, ?)",
-                    rows,
-                )
-                conn.commit()
-            finally:
-                conn.close()
+    def refresh(self, force: bool = False, min_interval: float = 2.0) -> bool:
+        if self._fetch_snapshot(force=force, min_interval=min_interval) is None:
+            return False
+        with self._lock:
+            self._version += 1
         return True
 
-    def _apply_poll(self, buckets: dict[str, dict], now: float) -> list[tuple]:
-        """Compare a fresh poll with the previous one and return quota_usage rows to store.
-        Always advances the baselines. Caller must hold self._lock."""
-        active = self._active
-        rows: list[tuple] = []
-        for key, info in buckets.items():
-            family, window = key.split("-", 1)
-            frac = info["remainingFraction"]
-            reset_ts = _parse_iso_ts(info.get("resetTime"))
-            prev = self._baseline.get(key)
-            lowest = (
-                frac
-                if prev is None or is_new_window(prev, reset_ts)
-                else min(prev["fraction"], frac)
+    def record_pending_turn(self, cid: str, ts: float, turn_time: str) -> int:
+        """Create a pending pre-request quota row as soon as the user sends a message."""
+        info = inspect_conversation(cid)
+        max_db = max((t.get("turnNo", 0) for t in (info or {}).get("turns") or []), default=0)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        try:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(expected_turn_no), 0) FROM turn_quotas WHERE conversation_id = ? AND turn_no IS NULL",
+                (cid,),
+            ).fetchone()
+            expected = max(max_db, row[0] if row else 0) + 1
+            cur = conn.execute(
+                "INSERT INTO turn_quotas (ts, conversation_id, turn_time, expected_turn_no) VALUES (?, ?, ?, ?)",
+                (ts, cid, turn_time, expected),
             )
-            self._baseline[key] = {
-                "fraction": lowest,
-                "resetTs": reset_ts,
-                "polledAt": now,
-            }
-            if prev is None or active is None or family != active["family"]:
-                continue
-            used = window_usage(window, prev, frac, reset_ts)
-            if used > 1e-7:
-                rows.append((now, active["cid"], window, active["reqCount"], used))
-        return rows
+            conn.commit()
+            row_id = int(cur.lastrowid)
+        finally:
+            conn.close()
+        with self._lock:
+            self._version += 1
+            self._in_flight = True
+        return row_id
 
-    def usage_rows(self, cid: str) -> list[tuple[str, int, float]]:
-        """(window, req_count, used_pct) for every quota drop charged to a conversation."""
+    def fetch_for_pending(self, row_id: int) -> bool:
+        """Fetch pre-request remaining quota once and store it on the pending turn row."""
+        buckets = self._fetch_snapshot(bypass_cooldown=True)
+        if not buckets:
+            return False
+        qmap = {k: v["remainingFraction"] for k, v in buckets.items()}
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        try:
+            conn.execute(
+                "UPDATE turn_quotas SET quotas_json = ? WHERE id = ?",
+                (json.dumps(qmap), row_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        with self._lock:
+            self._version += 1
+        return True
+
+    def resolve_and_attach_turns(self, cid: str, metrics: dict | None) -> dict | None:
+        """Bind pending quota rows to confirmed DB turns and prepend any still-pending turns."""
         if not cid:
-            return []
+            return metrics
         conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=2.0)
         try:
             rows = conn.execute(
-                "SELECT window, req_count, used_fraction FROM quota_usage WHERE conversation_id = ?",
+                "SELECT id, turn_time, expected_turn_no, turn_no, quotas_json FROM turn_quotas WHERE conversation_id = ? ORDER BY ts ASC, id ASC",
                 (cid,),
             ).fetchall()
         finally:
             conn.close()
-        return [(w, req, frac * 100.0) for w, req, frac in rows]
+
+        if not rows:
+            return metrics
+
+        db_turns_desc = list((metrics or {}).get("turns") or [])
+        db_turns_asc = sorted(db_turns_desc, key=lambda t: t.get("turnNo", 0))
+        bound: dict[int, dict] = {}
+        unbound: list[tuple] = []
+        for row_id, ttime, exp_no, turn_no, qjson in rows:
+            qmap = json.loads(qjson) if qjson else {}
+            if turn_no is not None:
+                bound[int(turn_no)] = qmap
+            else:
+                unbound.append((int(row_id), ttime, int(exp_no), qmap))
+
+        newly_bound: list[tuple[int, int]] = []
+        still_pending: list[tuple] = []
+        for item in unbound:
+            row_id, ttime, exp_no, qmap = item
+            matched = next(
+                (t for t in db_turns_asc if t.get("turnNo", 0) >= exp_no and int(t["turnNo"]) not in bound),
+                None,
+            )
+            if matched is not None:
+                tno = int(matched["turnNo"])
+                bound[tno] = qmap
+                newly_bound.append((tno, row_id))
+            else:
+                still_pending.append(item)
+
+        if newly_bound:
+            wconn = sqlite3.connect(self.db_path, timeout=5.0)
+            try:
+                wconn.executemany("UPDATE turn_quotas SET turn_no = ? WHERE id = ?", newly_bound)
+                wconn.commit()
+            finally:
+                wconn.close()
+
+        def _pcts(qmap: dict, model_name: str) -> tuple[float | None, float | None]:
+            fam = model_family(model_name)
+            f5h, fwk = qmap.get(f"{fam}-5h"), qmap.get(f"{fam}-weekly")
+            return (
+                round(f5h * 100.0, 4) if f5h is not None else None,
+                round(fwk * 100.0, 4) if fwk is not None else None,
+            )
+
+        base_model = ((metrics or {}).get("latest") or {}).get("model") or "Gemini"
+        turns_out: list[dict] = []
+        for _, ttime, exp_no, qmap in reversed(still_pending):
+            q5h, qwk = _pcts(qmap, base_model)
+            turns_out.append({
+                "turnNo": exp_no, "pending": True, "requestCount": None,
+                "durSum": None, "tps": None, "cachedIn": None, "totalIn": None,
+                "totalOut": None, "time": ttime, "quota5hPct": q5h, "quotaWeeklyPct": qwk,
+            })
+        for t in db_turns_desc:
+            t_obj = dict(t)
+            qmap = bound.get(int(t.get("turnNo", 0)))
+            if qmap is not None:
+                t_obj["quota5hPct"], t_obj["quotaWeeklyPct"] = _pcts(qmap, t.get("model") or base_model)
+            turns_out.append(t_obj)
+
+        out = dict(metrics) if metrics else {
+            "id": cid, "latest": None, "totals": None, "turns": [], "mtimeMs": int(time.time() * 1000),
+        }
+        if still_pending and not out.get("latest"):
+            out["latest"] = {"model": "Gemini"}
+        out["turns"] = turns_out
+        return out
 
     def error(self) -> str | None:
         with self._lock:
@@ -1058,81 +1117,51 @@ class QuotaTracker:
         with self._lock:
             return self._version
 
-    def drop_version(self) -> int:
-        with self._lock:
-            return self._drop_version
-
 
 QUOTA_TRACKER = QuotaTracker(QUOTA_DB_PATH)
+LOG_TAILER = CliLogTailer()
 
 
 def start_quota_watcher() -> None:
-    """Background watcher. Scanning conversation files for new requests is cheap and runs every 0.8s;
-    the quota API is queried after a new request and stops as soon as a drop is observed (or after backoff).
+    """Background watcher. Tails cli-*.log for user message sends and fetches pre-request quota once
+    (with up to 1 retry at 5s on failure).
     """
+    LOG_TAILER.seed_existing()
 
     def _loop():
         try:
             QUOTA_TRACKER.refresh(force=True)
         except Exception:
             pass
-        last_sig = snapshot_signature()
-        next_poll = 0.0
-        delays: list[float] = []
-        tick = 0
+        pending_queue: list[tuple[int, float, list[float]]] = []
+        last_auth_check = 0.0
         while True:
-            time.sleep(0.8)
-            tick += 1
+            time.sleep(WATCHER_POLL_INTERVAL_SEC)
             try:
                 now = time.time()
-                sig = snapshot_signature()
-                if sig[:3] != last_sig[:3]:
-                    last_sig = sig
-                    cid = sig[3]
-                    if cid and QUOTA_TRACKER.record_conversation_activity(cid):
-                        if not next_poll:
-                            delays = list(QUOTA_POLL_BACKOFF_SEC)
-                            next_poll = now + delays.pop(0)
-                        else:
-                            delays = list(QUOTA_POLL_BACKOFF_SEC[1:])
-                if next_poll and now >= next_poll:
-                    before_drop = QUOTA_TRACKER.drop_version()
-                    QUOTA_TRACKER.refresh(force=True)
-                    if QUOTA_TRACKER.drop_version() != before_drop or not delays:
-                        next_poll = 0.0
-                        delays = []
-                        QUOTA_TRACKER.clear_active()
-                    else:
-                        next_poll = now + delays.pop(0)
-                elif tick % 3 == 0 and QUOTA_TRACKER.has_auth_change():
-                    QUOTA_TRACKER.refresh(force=True)
+                for cid, ts, tstr in LOG_TAILER.poll_events():
+                    row_id = QUOTA_TRACKER.record_pending_turn(cid, ts, tstr)
+                    pending_queue.append((row_id, now, list(QUOTA_RETRY_DELAYS_SEC)))
+
+                next_queue: list[tuple[int, float, list[float]]] = []
+                for row_id, due_ts, retries in pending_queue:
+                    if now < due_ts:
+                        next_queue.append((row_id, due_ts, retries))
+                        continue
+                    ok = QUOTA_TRACKER.fetch_for_pending(row_id)
+                    if not ok and retries:
+                        next_queue.append((row_id, now + retries[0], retries[1:]))
+                pending_queue = next_queue
+                QUOTA_TRACKER.set_in_flight(bool(pending_queue))
+
+                if not pending_queue and (now - last_auth_check >= AUTH_CHECK_INTERVAL_SEC):
+                    last_auth_check = now
+                    if QUOTA_TRACKER.has_auth_change():
+                        QUOTA_TRACKER.refresh(force=True)
             except Exception:
                 pass
 
     threading.Thread(target=_loop, daemon=True).start()
-
-
-def attach_turn_quotas(
-    metrics: dict | None, usage: list[tuple[str, int, float]]
-) -> dict | None:
-    """Return a shallow copy of metrics with each turn's 5h / weekly quota usage summed in."""
-    if not metrics or not metrics.get("turns") or not usage:
-        return metrics
-    turns_out = []
-    for turn in metrics["turns"]:
-        s_req, e_req = turn.get("startReq", 0), turn.get("endReq", 0)
-        t_obj = dict(turn)
-        if s_req and e_req:
-            for window, field in (("5h", "quota5hPct"), ("weekly", "quotaWeeklyPct")):
-                hits = [
-                    pct
-                    for w, req, pct in usage
-                    if w == window and s_req <= req <= e_req
-                ]
-                if hits:
-                    t_obj[field] = round(sum(hits), 4)
-        turns_out.append(t_obj)
-    return {**metrics, "turns": turns_out}
 
 
 def get_active_payload(requested_cid: str = "", force_refresh: bool = False) -> dict:
@@ -1143,29 +1172,23 @@ def get_active_payload(requested_cid: str = "", force_refresh: bool = False) -> 
     conv_meta = None
     if is_valid_cid(cid):
         conv_meta = {"id": cid}
-        if not (BASE_DIR / "conversations" / f"{cid}.db").is_file():
-            cid = ""
     else:
         cid = ""
 
     metrics = inspect_conversation(cid) if cid else None
-    has_latest = bool(metrics and metrics.get("latest"))
-    account_email = get_conversation_last_account(cid) if (cid and has_latest) else ""
-    usage = QUOTA_TRACKER.usage_rows(cid)
-    totals = {
-        w: round(sum(pct for uw, _, pct in usage if uw == w), 4)
-        for w in QUOTA_WINDOWS
-        if any(uw == w for uw, _, _ in usage)
-    }
+    resolved_metrics = QUOTA_TRACKER.resolve_and_attach_turns(cid, metrics)
+    has_activity = bool(
+        resolved_metrics
+        and (resolved_metrics.get("latest") or resolved_metrics.get("turns"))
+    )
+    account_email = get_conversation_last_account(cid) if (cid and has_activity) else ""
 
     return {
         "conversation": conv_meta,
-        "metrics": attach_turn_quotas(metrics, usage),
+        "metrics": resolved_metrics,
         "accountEmail": account_email,
         "quota": {
             "error": QUOTA_TRACKER.error(),
-            "total5hPct": totals.get("5h"),
-            "totalWeeklyPct": totals.get("weekly"),
         },
     }
 
@@ -1264,13 +1287,19 @@ def is_agy_running() -> bool:
 def watch_agy_exit(server: ThreadingHTTPServer) -> None:
     started_at = time.time()
     saw_agy = False
+    exited_at: float | None = None
+    max_drain = sum(QUOTA_RETRY_DELAYS_SEC) + 5.0
     while True:
         time.sleep(1)
         if is_agy_running():
             saw_agy = True
+            exited_at = None
         elif saw_agy or (time.time() - started_at > 10):
-            server.shutdown()
-            return
+            if exited_at is None:
+                exited_at = time.time()
+            if not QUOTA_TRACKER.has_in_flight() or (time.time() - exited_at > max_drain):
+                server.shutdown()
+                return
 
 
 def main():

@@ -129,32 +129,21 @@ class TestServerCore(unittest.TestCase):
         huge_ts = _pb_bytes(1, _pb_bytes(1, _pb_varint(1, 9999999999999999)))
         self.assertEqual(server.parse_step_time(huge_ts), "—")
 
-    def test_group_by_turns_and_attach_turn_quotas(self):
+    def test_group_by_turns_and_resolve_turn_quotas(self):
         reqs = [
-            {"lastStepIndex": 1, "uncachedIn": 100, "cachedIn": 900, "totalOut": 50, "duration": 2.0, "streaming": 1.0},
-            {"lastStepIndex": 3, "uncachedIn": 200, "cachedIn": 800, "totalOut": 100, "duration": 2.0, "streaming": 1.5},
-            {"lastStepIndex": 12, "uncachedIn": 300, "cachedIn": 1700, "totalOut": 200, "duration": 4.0, "streaming": 2.0},
+            {"lastStepIndex": 1, "uncachedIn": 100, "cachedIn": 900, "totalOut": 50, "duration": 2.0, "streaming": 1.0, "model": "Gemini 4 Hydrogen (Medium)"},
+            {"lastStepIndex": 3, "uncachedIn": 200, "cachedIn": 800, "totalOut": 100, "duration": 2.0, "streaming": 1.5, "model": "Gemini 4 Hydrogen (Medium)"},
+            {"lastStepIndex": 12, "uncachedIn": 300, "cachedIn": 1700, "totalOut": 200, "duration": 4.0, "streaming": 2.0, "model": "Claude Opus 5.5 (High)"},
         ]
         user_steps = [(0, "11/25 01:00"), (10, "11/25 01:05")]
         turns = server.group_by_turns(reqs, user_steps)
-        # Returned newest turn first
         self.assertEqual(len(turns), 2)
         self.assertEqual(turns[0]["turnNo"], 2)
+        self.assertEqual(turns[0]["model"], "Claude Opus 5.5 (High)")
         self.assertEqual((turns[0]["startReq"], turns[0]["endReq"]), (3, 3))
         self.assertEqual(turns[1]["turnNo"], 1)
+        self.assertEqual(turns[1]["model"], "Gemini 4 Hydrogen (Medium)")
         self.assertEqual((turns[1]["startReq"], turns[1]["endReq"]), (1, 2))
-
-        metrics = {"turns": turns}
-        deltas = [
-            ("5h", 1, 0.25),
-            ("5h", 2, 0.35),
-            ("5h", 3, 1.125),
-        ]
-        merged = server.attach_turn_quotas(metrics, deltas)
-        self.assertAlmostEqual(merged["turns"][0]["quota5hPct"], 1.125, places=4)
-        self.assertAlmostEqual(merged["turns"][1]["quota5hPct"], 0.6, places=4)
-        # Ensure original cached dict was not mutated
-        self.assertNotIn("quota5hPct", turns[0])
 
     def test_get_active_payload_new_cid_does_not_fallback(self):
         new_cid = "00000000-0000-0000-0000-000000000000"
@@ -162,8 +151,7 @@ class TestServerCore(unittest.TestCase):
         self.assertEqual(payload["conversation"], {"id": new_cid})
         self.assertIsNone(payload["metrics"])
         self.assertEqual(payload["accountEmail"], "")
-        self.assertIsNone(payload["quota"]["total5hPct"])
-        self.assertIsNone(payload["quota"]["totalWeeklyPct"])
+        self.assertIn("error", payload["quota"])
 
     def test_get_active_payload_includes_account_email_for_active_conversation(self):
         cid = "aaaaaaaa-0000-0000-0000-000000000099"
@@ -188,7 +176,7 @@ class TestServerCore(unittest.TestCase):
             }
             with mock.patch.object(server, "BASE_DIR", base), \
                  mock.patch.object(server, "inspect_conversation", return_value=fake_metrics), \
-                 mock.patch.object(server.QUOTA_TRACKER, "usage_rows", return_value=[]):
+                 mock.patch.object(server.QUOTA_TRACKER, "resolve_and_attach_turns", return_value=fake_metrics):
                 payload = server.get_active_payload(requested_cid=cid)
             self.assertEqual(payload["accountEmail"], "active@example.com")
 
@@ -277,170 +265,123 @@ class TestServerCore(unittest.TestCase):
     def _total(self, *row_lists) -> float:
         return sum(r[4] for rows in row_lists for r in rows)
 
-    def test_window_usage_reset_inside_conversation_counts_only_real_drops(self):
-        # 37% -> 35% -> (window reset) 100% -> 97%  ==  2% + 0% + 3% = 5%
+    def test_cli_log_tailer_detects_new_send_events_only(self):
         with tempfile.TemporaryDirectory() as td:
-            qt = server.QuotaTracker(Path(td) / "quota.db")
-            t = self.T0
-            old_reset = t + 3 * 3600
-            self.assertEqual(self._poll(qt, t, gemini_5h=(0.37, old_reset)), [])
-            r1 = self._poll(qt, t + 600, gemini_5h=(0.35, old_reset))
-            new_reset = t + 1200 + 5 * 3600
-            r2 = self._poll(qt, t + 1200, gemini_5h=(1.00, new_reset))
-            r3 = self._poll(qt, t + 1800, gemini_5h=(0.97, new_reset))
-            self.assertAlmostEqual(self._total(r1), 0.02, places=6)
-            self.assertEqual(r2, [])
-            self.assertAlmostEqual(self._total(r3), 0.03, places=6)
-            self.assertAlmostEqual(self._total(r1, r2, r3), 0.05, places=6)
-
-    def test_window_usage_new_window_started_between_polls_counts_its_usage(self):
-        with tempfile.TemporaryDirectory() as td:
-            qt = server.QuotaTracker(Path(td) / "quota.db")
-            t = self.T0
-            self._poll(qt, t, gemini_5h=(0.35, t + 3600 * 3))
-            # no poll saw the 100% state; new window began 100s before this poll, after the last poll
-            rows = self._poll(qt, t + 600, gemini_5h=(0.97, t + 500 + 5 * 3600))
-            self.assertAlmostEqual(self._total(rows), 0.03, places=6)
-
-    def test_window_usage_new_window_started_before_previous_poll_is_not_charged(self):
-        with tempfile.TemporaryDirectory() as td:
-            qt = server.QuotaTracker(Path(td) / "quota.db")
-            t = self.T0
-            self._poll(qt, t, gemini_5h=(0.0755, t + 3 * 86400))
-            # new window began an hour before the previous poll: its 14% was used before this interval
-            rows = self._poll(qt, t + 600, gemini_5h=(0.8559, t - 3600 + 5 * 3600))
-            self.assertEqual(rows, [])
-            rows = self._poll(qt, t + 1200, gemini_5h=(0.8359, t - 3600 + 5 * 3600))
-            self.assertAlmostEqual(self._total(rows), 0.02, places=6)
-
-    def test_window_usage_weekly_rollover_uses_week_length(self):
-        with tempfile.TemporaryDirectory() as td:
-            qt = server.QuotaTracker(Path(td) / "quota.db")
-            t = self.T0
-            self._poll(qt, t, gemini_weekly=(0.20, t + 86400))
-            new_reset = t + 300 + 7 * 86400
-            rows = self._poll(qt, t + 600, gemini_weekly=(0.99, new_reset))
-            self.assertAlmostEqual(self._total(rows), 0.01, places=6)
-
-    def test_5h_not_undercounted_when_5h_window_rolls_but_weekly_does_not(self):
-        with tempfile.TemporaryDirectory() as td:
-            qt = server.QuotaTracker(Path(td) / "quota.db")
-            t = self.T0
-            week_reset = t + 3 * 86400
-            self._poll(qt, t, gemini_5h=(0.80, t + 1800), gemini_weekly=(0.50, week_reset))
-            rows = self._poll(
-                qt, t + 600,
-                gemini_5h=(0.98, t + 500 + 5 * 3600), gemini_weekly=(0.495, week_reset),
+            log_dir = Path(td)
+            log_file = log_dir / "cli-20261201_140000.log"
+            cid1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            cid2 = "bbbbbbbb-0000-0000-0000-000000000002"
+            log_file.write_text(
+                f"I1201 13:50:00.000000 1 latency_breakdown.go:168] SEND_USER_CASCADE_MESSAGE_LATENCY map[cascade_id:{cid1}]\n",
+                encoding="utf-8",
             )
-            by_key = {r[2]: r[4] for r in rows}
-            self.assertAlmostEqual(by_key["5h"], 0.02, places=6)
-            self.assertAlmostEqual(by_key["weekly"], 0.005, places=6)
-            self.assertGreaterEqual(by_key["5h"], by_key["weekly"])
+            tailer = server.CliLogTailer(log_dir)
+            tailer.seed_existing()
+            self.assertEqual(tailer.poll_events(), [])
 
-    def test_window_usage_ignores_reset_time_drift_at_full_quota(self):
+            with log_file.open("a", encoding="utf-8") as f:
+                f.write(
+                    f"I1201 14:01:05.123456 2 latency_breakdown.go:168] SEND_USER_CASCADE_MESSAGE_LATENCY map[cascade_id:{cid2}]\n"
+                )
+            events = tailer.poll_events()
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0][0], cid2)
+            self.assertEqual(events[0][2], "12/01 14:01")
+            self.assertEqual(tailer.poll_events(), [])
+
+    def test_pending_turn_pre_request_quota_and_db_binding(self):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
-            t = self.T0
-            self._poll(qt, t, **{"3p_5h": (1.0, t + 5 * 3600 + 8)}, family="3p")
-            self.assertEqual(self._poll(qt, t + 10, **{"3p_5h": (1.0, t + 5 * 3600 + 18)}, family="3p"), [])
-            rows = self._poll(qt, t + 20, **{"3p_5h": (0.95, t + 5 * 3600 + 25)}, family="3p")
-            self.assertAlmostEqual(self._total(rows), 0.05, places=6)
+            cid = "c0000000-0000-0000-0000-000000000001"
+            buckets = {
+                "gemini-5h": {"remainingFraction": 0.92, "resetTime": "2099-01-01T05:00:00Z"},
+                "gemini-weekly": {"remainingFraction": 0.85, "resetTime": "2099-01-07T00:00:00Z"},
+                "3p-5h": {"remainingFraction": 0.60, "resetTime": "2099-01-01T05:00:00Z"},
+                "3p-weekly": {"remainingFraction": 0.70, "resetTime": "2099-01-07T00:00:00Z"},
+            }
+            tok = ("tok-1", "2099-01-01T00:00:00Z", "u@test")
+            with mock.patch.object(server, "inspect_conversation", return_value=None):
+                row_id = qt.record_pending_turn(cid, self.T0, "12/01 14:00")
+            with mock.patch.object(server, "read_oauth_token", return_value=tok), \
+                 mock.patch.object(qt, "_fetch_buckets", return_value=buckets):
+                self.assertTrue(qt.fetch_for_pending(row_id))
 
-    def test_window_usage_rise_is_noise_only_new_lows_count(self):
-        # 35% -> 36% -> 34% consumes 1% (only the part below the lowest value seen)
+            # Before DB writes: pending row appears with default Gemini model & gemini quota
+            pending_res = qt.resolve_and_attach_turns(cid, None)
+            self.assertEqual(pending_res["latest"]["model"], "Gemini")
+            self.assertEqual(len(pending_res["turns"]), 1)
+            self.assertTrue(pending_res["turns"][0]["pending"])
+            self.assertIsNone(pending_res["turns"][0]["requestCount"])
+            self.assertAlmostEqual(pending_res["turns"][0]["quota5hPct"], 92.0, places=4)
+            self.assertAlmostEqual(pending_res["turns"][0]["quotaWeeklyPct"], 85.0, places=4)
+
+            # Once DB writes turn 1 with Claude model, it binds and picks 3p quota
+            db_metrics = {
+                "id": cid,
+                "latest": {"model": "Claude Opus 5.5 (High)"},
+                "totals": {"requests": 3},
+                "turns": [{"turnNo": 1, "requestCount": 3, "startReq": 1, "endReq": 3, "model": "Claude Opus 5.5 (High)", "time": "12/01 14:00"}],
+            }
+            bound_res = qt.resolve_and_attach_turns(cid, db_metrics)
+            self.assertEqual(len(bound_res["turns"]), 1)
+            self.assertNotIn("pending", bound_res["turns"][0])
+            self.assertAlmostEqual(bound_res["turns"][0]["quota5hPct"], 60.0, places=4)
+            self.assertAlmostEqual(bound_res["turns"][0]["quotaWeeklyPct"], 70.0, places=4)
+
+    def test_pending_turn_uses_previous_conversation_model_family(self):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
-            t, reset = self.T0, self.T0 + 3600
-            self._poll(qt, t, gemini_5h=(0.35, reset))
-            self.assertEqual(self._poll(qt, t + 10, gemini_5h=(0.36, reset)), [])
-            rows = self._poll(qt, t + 20, gemini_5h=(0.34, reset))
-            self.assertAlmostEqual(self._total(rows), 0.01, places=6)
+            cid = "c0000000-0000-0000-0000-000000000002"
+            db_metrics = {
+                "id": cid,
+                "latest": {"model": "Claude Sonnet 5.5 (Medium)"},
+                "totals": {"requests": 2},
+                "turns": [{"turnNo": 1, "requestCount": 2, "startReq": 1, "endReq": 2, "model": "Claude Sonnet 5.5 (Medium)", "time": "12/01 13:55"}],
+            }
+            with mock.patch.object(server, "inspect_conversation", return_value=db_metrics):
+                row_id = qt.record_pending_turn(cid, self.T0, "12/01 14:02")
+            buckets = {
+                "gemini-5h": {"remainingFraction": 0.90, "resetTime": ""},
+                "gemini-weekly": {"remainingFraction": 0.95, "resetTime": ""},
+                "3p-5h": {"remainingFraction": 0.42, "resetTime": ""},
+                "3p-weekly": {"remainingFraction": 0.88, "resetTime": ""},
+            }
+            with mock.patch.object(server, "read_oauth_token", return_value=("tok", "", "u@test")), \
+                 mock.patch.object(qt, "_fetch_buckets", return_value=buckets):
+                self.assertTrue(qt.fetch_for_pending(row_id))
 
-    def test_window_usage_api_flip_flop_is_not_consumption(self):
-        # observed: 0.989933 -> 0.999586 -> 0.989933 with no usage in between
+            res = qt.resolve_and_attach_turns(cid, db_metrics)
+            self.assertEqual(len(res["turns"]), 2)
+            self.assertTrue(res["turns"][0]["pending"])
+            self.assertAlmostEqual(res["turns"][0]["quota5hPct"], 42.0, places=4)
+            self.assertAlmostEqual(res["turns"][0]["quotaWeeklyPct"], 88.0, places=4)
+
+    def test_quota_retry_config_and_failure_stops_cleanly(self):
+        self.assertEqual(server.QUOTA_RETRY_DELAYS_SEC, (5.0,))
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
-            t, reset = self.T0, self.T0 + 3600
-            self._poll(qt, t, gemini_5h=(0.989933, reset))
-            self.assertEqual(self._poll(qt, t + 10, gemini_5h=(0.999586, reset)), [])
-            self.assertEqual(self._poll(qt, t + 20, gemini_5h=(0.989933, reset)), [])
-            rows = self._poll(qt, t + 30, gemini_5h=(0.979933, reset))
-            self.assertAlmostEqual(self._total(rows), 0.01, places=6)
+            cid = "c0000000-0000-0000-0000-000000000003"
+            with mock.patch.object(server, "inspect_conversation", return_value=None):
+                row_id = qt.record_pending_turn(cid, self.T0, "12/01 14:03")
+            with mock.patch.object(server, "read_oauth_token", return_value=("tok", "", "u@test")), \
+                 mock.patch.object(qt, "_fetch_buckets", side_effect=RuntimeError("LS down")):
+                self.assertFalse(qt.fetch_for_pending(row_id))
+            self.assertIn("LS down", qt.error())
 
-    def test_window_usage_new_window_resets_the_lowest_baseline(self):
+    def test_account_switch_detected_and_refreshes_snapshot(self):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
-            t = self.T0
-            self._poll(qt, t, gemini_5h=(0.10, t + 3600))
-            self._poll(qt, t + 600, gemini_5h=(1.00, t + 600 + 5 * 3600))
-            rows = self._poll(qt, t + 1200, gemini_5h=(0.97, t + 600 + 5 * 3600))
-            self.assertAlmostEqual(self._total(rows), 0.03, places=6)
-
-    def test_window_usage_has_no_artificial_cap(self):
-        with tempfile.TemporaryDirectory() as td:
-            qt = server.QuotaTracker(Path(td) / "quota.db")
-            t, reset = self.T0, self.T0 + 3600
-            self._poll(qt, t, gemini_5h=(0.90, reset))
-            rows = self._poll(qt, t + 10, gemini_5h=(0.20, reset))
-            self.assertAlmostEqual(self._total(rows), 0.70, places=6)
-
-    def test_quota_drop_only_charged_to_matching_family_and_recent_activity(self):
-        with tempfile.TemporaryDirectory() as td:
-            qt = server.QuotaTracker(Path(td) / "quota.db")
-            t, reset = self.T0, self.T0 + 3600
-            self._poll(qt, t, gemini_5h=(0.90, reset), **{"3p_5h": (0.90, reset)})
-            # Gemini activity: the 3p drop belongs to some other client
-            rows = self._poll(qt, t + 10, gemini_5h=(0.88, reset), **{"3p_5h": (0.80, reset)})
-            self.assertEqual([(r[2], round(r[4], 6)) for r in rows], [("5h", 0.02)])
-            # Once active is cleared after polling finishes, subsequent drops are not charged
-            qt.clear_active()
-            with qt._lock:
-                rows = qt._apply_poll(self._bucket("gemini-5h", 0.70, reset), t + 20)
-            self.assertEqual(rows, [])
-
-    def test_first_request_of_a_new_conversation_is_charged(self):
-        with tempfile.TemporaryDirectory() as td:
-            qt = server.QuotaTracker(Path(td) / "quota.db")
-            cid = "a0000000-0000-0000-0000-000000000001"
-
-            def info(n):
-                return {"totals": {"requests": n}, "latest": {"model": "Gemini 4 Neon (Medium)"}}
-
-            # a conversation unseen until now: its first request is activity
-            with mock.patch.object(server, "inspect_conversation", return_value=info(5)):
-                self.assertTrue(qt.record_conversation_activity(cid))
-                self.assertFalse(qt.record_conversation_activity(cid))  # no new request
-            new_cid = "a0000000-0000-0000-0000-000000000002"
-            with mock.patch.object(server, "inspect_conversation", return_value=info(1)):
-                self.assertTrue(qt.record_conversation_activity(new_cid))
-            with qt._lock:
-                self.assertEqual((qt._active["cid"], qt._active["reqCount"], qt._active["family"]), (new_cid, 1, "gemini"))
-            with mock.patch.object(server, "inspect_conversation", return_value=info(2)):
-                self.assertTrue(qt.record_conversation_activity(new_cid))
-
-    def test_quota_tracker_resets_baseline_on_account_switch_without_bogus_delta(self):
-        with tempfile.TemporaryDirectory() as td:
-            qt = server.QuotaTracker(Path(td) / "quota.db")
-            cid = "aaaaaaaa-0000-0000-0000-000000000001"
             models_a = {"groups": [{"name": "Gemini Models", "buckets": [{"window": "5h", "remainingFraction": 0.90, "resetTime": "2099-01-01T05:00:00Z"}]}]}
-            models_b_lower = {"groups": [{"name": "Gemini Models", "buckets": [{"window": "5h", "remainingFraction": 0.40, "resetTime": "2099-01-01T05:00:00Z"}]}]}
+            models_b = {"groups": [{"name": "Gemini Models", "buckets": [{"window": "5h", "remainingFraction": 0.40, "resetTime": "2099-01-01T05:00:00Z"}]}]}
             with mock.patch.object(server, "read_oauth_token", return_value=("tok-a", "2099-01-01T00:00:00Z", "a@example.com")), \
                  mock.patch.object(qt, "_post_v1", return_value=models_a):
                 self.assertTrue(qt.refresh(force=True))
-            with qt._lock:
-                qt._conv_requests[cid] = 2
-                qt._active = {"cid": cid, "reqCount": 2, "family": "gemini", "ts": time.time()}
 
             with mock.patch.object(server, "read_oauth_token", return_value=("tok-b", "2099-01-01T00:00:00Z", "b@example.com")), \
-                 mock.patch.object(qt, "_post_v1", return_value=models_b_lower):
+                 mock.patch.object(qt, "_post_v1", return_value=models_b):
                 self.assertTrue(qt.has_auth_change())
                 self.assertTrue(qt.refresh(force=False, min_interval=999.0))
-
-            self.assertEqual(qt.usage_rows(cid), [])
-            with qt._lock:
-                self.assertEqual(qt._conv_requests, {})
-                self.assertIsNone(qt._active)
-                self.assertAlmostEqual(qt._baseline["gemini-5h"]["fraction"], 0.40, places=6)
+                self.assertFalse(qt.has_auth_change())
 
     def test_fetch_buckets_from_cloudcode_summary(self):
         with tempfile.TemporaryDirectory() as td:
@@ -581,40 +522,6 @@ class TestServerCore(unittest.TestCase):
             self.assertAlmostEqual(buckets["gemini-weekly"]["remainingFraction"], 0.091, places=3)
             self.assertAlmostEqual(buckets["3p-5h"]["remainingFraction"], 0.407, places=3)
             self.assertAlmostEqual(buckets["3p-weekly"]["remainingFraction"], 0.703, places=3)
-
-    def test_quota_tracker_dual_window_deltas(self):
-        with tempfile.TemporaryDirectory() as td:
-            qt = server.QuotaTracker(Path(td) / "quota.db")
-            cid = "c0000000-0000-0000-0000-000000000001"
-            buckets_v1 = {
-                "3p-5h": {"remainingFraction": 0.50, "resetTime": "2099-01-01T05:00:00Z"},
-                "3p-weekly": {"remainingFraction": 0.80, "resetTime": "2099-01-07T00:00:00Z"},
-            }
-            buckets_v2 = {
-                "3p-5h": {"remainingFraction": 0.45, "resetTime": "2099-01-01T05:00:00Z"},
-                "3p-weekly": {"remainingFraction": 0.78, "resetTime": "2099-01-07T00:00:00Z"},
-            }
-            tok = ("tok-1", "2099-01-01T00:00:00Z", "u@test")
-            with mock.patch.object(server, "read_oauth_token", return_value=tok), \
-                 mock.patch.object(qt, "_fetch_buckets", return_value=buckets_v1):
-                self.assertTrue(qt.refresh(force=True))
-
-            with qt._lock:
-                qt._active = {"cid": cid, "reqCount": 1, "family": "3p", "ts": time.time()}
-
-            qt._last_fetch_ts = 0.0
-            with mock.patch.object(server, "read_oauth_token", return_value=tok), \
-                 mock.patch.object(qt, "_fetch_buckets", return_value=buckets_v2):
-                self.assertTrue(qt.refresh(force=True))
-
-            usage = qt.usage_rows(cid)
-            self.assertEqual(sorted((w, req, round(pct, 4)) for w, req, pct in usage), [("5h", 1, 5.0), ("weekly", 1, 2.0)])
-
-            metrics = {"turns": [{"turnNo": 1, "startReq": 1, "endReq": 1}]}
-            merged = server.attach_turn_quotas(metrics, usage)
-            self.assertAlmostEqual(merged["turns"][0]["quota5hPct"], 5.0, places=4)
-            self.assertAlmostEqual(merged["turns"][0]["quotaWeeklyPct"], 2.0, places=4)
-            self.assertNotIn("quota5hPct", metrics["turns"][0])
 
     def test_http_routes_backend_only(self):
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)

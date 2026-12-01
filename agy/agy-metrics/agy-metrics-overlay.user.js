@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         agy-metrics Remote Control 內嵌上下文監控
 // @namespace    https://github.com/Artin0123/harness-setup
-// @version      2.3.0
+// @version      2.4.0
 // @description  在 antigravity.google.com 對話框模型選擇器右側內嵌上下文進度環按鈕，即時顯示對話統計與雙週期 (weekly / 5h) 額度消耗，支援手機橫向滑動、動態高度貼合標題欄與區網主機 IP 連線（連接本機或區網 agy-metrics；支援跨網域 iframe 與 Google Trusted Types）。
 // @updateURL    https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @downloadURL  https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
@@ -46,7 +46,7 @@
   const DEFAULT_PORT = 47891;
   const LOCAL_BASE = `http://127.0.0.1:${DEFAULT_PORT}`;
   const HOST_STORE_KEY = 'agy_metrics_custom_host';
-  const PING_INTERVAL_MS = 1500;
+  const PING_INTERVAL_MS = 1000;
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const MODEL_BTN_SEL = '[data-testid="model-selector-trigger"]';
   const CONV_PATH_RE = /\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
@@ -505,6 +505,7 @@
       lastRenderKey = '';
       render();
       positionPanel();
+      if (activeBase) fetchActive();
     } else {
       composerRO.disconnect();
       observedComposer = null;
@@ -761,7 +762,8 @@
     const convId = lastData.conversation?.id || '';
     const accountEmail = lastData.accountEmail || '';
     const displayErr = q.error || '';
-    const renderKey = `${convId}|${m?.mtimeMs || 0}|${t?.requests || 0}|${l?.model || ''}|${accountEmail}|${l?.contextTokens ?? ''}|${l?.maxContextTokens ?? ''}|${q.total5hPct ?? ''}|${q.totalWeeklyPct ?? ''}|${displayErr}`;
+    const turnQuotaKey = turns.map((tr) => `${tr.pending ? 1 : 0}:${tr.requestCount ?? ''}:${tr.time || ''}:${tr.quota5hPct ?? ''}:${tr.quotaWeeklyPct ?? ''}`).join(',');
+    const renderKey = `${convId}|${m?.mtimeMs || 0}|${t?.requests || 0}|${l?.model || ''}|${accountEmail}|${l?.contextTokens ?? ''}|${l?.maxContextTokens ?? ''}|${turnQuotaKey}|${displayErr}`;
     if (renderKey === lastRenderKey) return;
     lastRenderKey = renderKey;
     lastHostPromptKey = '';
@@ -777,7 +779,6 @@
     const children = [];
     if (displayErr) children.push(h('div', { className: 'err-banner' }, displayErr));
 
-    const convDeltaTotal = q.total5hPct;
     const modelText = l?.model || '—';
     const accountText = accountEmail || '—';
     const usedCtxNode = l && l.contextTokens != null
@@ -816,13 +817,13 @@
         makeColgroup(),
         h('thead', null,
           h('tr', null,
+            h('th', null, '執行時間'),
             h('th', null, '請求數'),
             h('th', null, '耗時'),
             h('th', null, 'TPS'),
             h('th', null, '輸入 (已快取)'),
             h('th', null, '輸出'),
-            h('th', null, '額度扣減 (weekly / 5h)'),
-            h('th', null, '執行時間')
+            h('th', null, '請求前額度 (weekly / 5h)')
           )
         )
       )
@@ -835,13 +836,13 @@
           turns.length
             ? turns.map((tr) =>
                 h('tr', null,
-                  h('td', null, String(tr.requestCount)),
-                  h('td', null, fmtSec(tr.durSum)),
+                  h('td', null, tr.time || '—'),
+                  h('td', null, tr.requestCount != null ? String(tr.requestCount) : '…'),
+                  h('td', null, tr.durSum != null ? fmtSec(tr.durSum) : '—'),
                   h('td', null, tr.tps ? tr.tps.toFixed(1) : '—'),
-                  h('td', null, `${fmtTok(tr.totalIn)} (${fmtTok(tr.cachedIn)})`),
-                  h('td', null, fmtTok(tr.totalOut)),
-                  h('td', null, renderDeltaCell(tr.quotaWeeklyPct, tr.quota5hPct)),
-                  h('td', null, tr.time || '—')
+                  h('td', null, tr.totalIn != null ? `${fmtTok(tr.totalIn)} (${fmtTok(tr.cachedIn)})` : '—'),
+                  h('td', null, tr.totalOut != null ? fmtTok(tr.totalOut) : '—'),
+                  h('td', null, renderDeltaCell(tr.quotaWeeklyPct, tr.quota5hPct))
                 )
               )
             : [h('tr', null, h('td', { colspan: '7' }, '尚無請求紀錄'))]
@@ -854,13 +855,13 @@
         makeColgroup(),
         h('tbody', null,
           h('tr', null,
+            h('td', null, `${turns.length} 輪對話`),
             h('td', null, t ? String(t.requests) : '0'),
             h('td', null, t ? fmtSec(t.durSum) : '—'),
             h('td', null, t && t.tps ? t.tps.toFixed(1) : '—'),
             h('td', null, t ? `${fmtTok(t.totalIn)} (${fmtTok(t.cachedIn)})` : '—'),
             h('td', null, t ? fmtTok(t.totalOut) : '—'),
-            h('td', null, renderDeltaCell(q.totalWeeklyPct, convDeltaTotal)),
-            h('td', null, `${turns.length} 輪對話`)
+            h('td', null, '')
           )
         )
       )
