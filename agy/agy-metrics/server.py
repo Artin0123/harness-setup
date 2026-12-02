@@ -31,7 +31,7 @@ USER_AGENT = "antigravity/1.5.20"
 WATCHER_POLL_INTERVAL_SEC = 0.5
 AUTH_CHECK_INTERVAL_SEC = 3.0
 QUOTA_RETRY_DELAYS_SEC = (2.0,)  # max 1 retry, 2s interval
-_USER_INPUT_STEP_TYPE = 15
+_USER_INPUT_STEP_TYPE = 14
 
 
 # ---------------------------------------------------------------------------
@@ -732,7 +732,7 @@ def parse_available_models_quota(data: dict | None) -> dict[str, float]:
 
 
 class ConversationStepWatcher:
-    """Watches conversations/*.db (including -wal) for newly written user input steps (step_type=15)."""
+    """Watches conversations/*.db (including -wal) for newly written user input steps (step_type=14)."""
 
     def __init__(self, conv_dir: Path | None = None):
         self.conv_dir = conv_dir
@@ -1218,7 +1218,7 @@ STEP_WATCHER = ConversationStepWatcher()
 
 
 def start_quota_watcher() -> None:
-    """Background watcher. Polls conversations/*.db for new user input steps (step_type=15)
+    """Background watcher. Polls conversations/*.db for new user input steps (step_type=14)
     and dispatches non-blocking pre-request quota fetches (with up to 1 retry at 2s on failure).
     """
     STEP_WATCHER.seed_existing()

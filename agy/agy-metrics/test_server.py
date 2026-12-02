@@ -269,7 +269,7 @@ class TestServerCore(unittest.TestCase):
             con1 = sqlite3.connect(str(db1))
             con1.execute("PRAGMA journal_mode=WAL")
             con1.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER)")
-            con1.execute("INSERT INTO steps VALUES (0, 15, 3), (1, 132, 3)")
+            con1.execute("INSERT INTO steps VALUES (0, 14, 3), (1, 15, 3)")
             con1.commit()
             con1.close()
 
@@ -277,14 +277,14 @@ class TestServerCore(unittest.TestCase):
             watcher.seed_existing()
             self.assertEqual(watcher.poll_events(), [])
 
-            # Append a non-user step (132) -> should not trigger
+            # Append non-user steps (15 planner response / 132 tool) -> should not trigger
             con1 = sqlite3.connect(str(db1))
-            con1.execute("INSERT INTO steps VALUES (2, 132, 2)")
+            con1.execute("INSERT INTO steps VALUES (2, 15, 3), (3, 132, 2)")
             con1.commit()
             self.assertEqual(watcher.poll_events(), [])
 
-            # Append a new user input step (15) while connection/WAL is open -> triggers immediately
-            con1.execute("INSERT INTO steps VALUES (3, 15, 3)")
+            # Append a new user input step (14) while connection/WAL is open -> triggers immediately
+            con1.execute("INSERT INTO steps VALUES (4, 14, 3)")
             con1.commit()
             events = watcher.poll_events()
             con1.close()
@@ -297,7 +297,7 @@ class TestServerCore(unittest.TestCase):
             con2 = sqlite3.connect(str(db2))
             con2.execute("PRAGMA journal_mode=WAL")
             con2.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER)")
-            con2.execute("INSERT INTO steps VALUES (0, 15, 3)")
+            con2.execute("INSERT INTO steps VALUES (0, 14, 3)")
             con2.commit()
             con2.close()
             events2 = watcher.poll_events()
@@ -306,7 +306,7 @@ class TestServerCore(unittest.TestCase):
 
             # Transient read failure must not advance _sigs, so retry succeeds on next poll
             con2 = sqlite3.connect(str(db2))
-            con2.execute("INSERT INTO steps VALUES (1, 15, 3)")
+            con2.execute("INSERT INTO steps VALUES (1, 14, 3)")
             con2.commit()
             con2.close()
             with mock.patch.object(watcher, "_read_new_user_steps", return_value=None):
