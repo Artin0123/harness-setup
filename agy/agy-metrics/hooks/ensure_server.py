@@ -59,6 +59,10 @@ def stop_server(port: int) -> None:
         urllib.request.urlopen(req, timeout=2).read()
     except Exception:
         pass
+    for _ in range(20):
+        if not is_listening(port):
+            break
+        time.sleep(0.05)
 
 
 def spawn_detached(script_args: list[str]) -> None:
