@@ -265,7 +265,7 @@ def group_by_turns(
 
 
 _CONV_CACHE_LOCK = threading.Lock()
-_CONV_CACHE: dict[str, tuple[int, int, dict]] = {}
+_CONV_CACHE: dict[str, tuple[int, int, int, dict]] = {}
 
 
 def is_valid_cid(cid: str) -> bool:
@@ -282,13 +282,20 @@ def inspect_conversation(cid: str) -> dict | None:
         db_mtime = db_path.stat().st_mtime_ns
         wal_path = db_path.with_name(db_path.name + "-wal")
         wal_mtime = wal_path.stat().st_mtime_ns if wal_path.is_file() else 0
+        wal_size = 0
+        if wal_mtime:
+            with wal_path.open("rb") as wf:
+                wal_size = wf.seek(0, os.SEEK_END)
     except OSError:
         return None
 
+    prev_reqs = -1
     with _CONV_CACHE_LOCK:
         cached = _CONV_CACHE.get(cid)
-        if cached and cached[0] == db_mtime and cached[1] == wal_mtime:
-            return cached[2]
+        if cached:
+            if cached[0] == db_mtime and cached[1] == wal_mtime and cached[2] == wal_size:
+                return cached[3]
+            prev_reqs = (cached[3].get("totals") or {}).get("requests", 0)
 
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
@@ -313,17 +320,22 @@ def inspect_conversation(cid: str) -> dict | None:
         if item:
             requests.append(item)
 
+    mtime_ms = int(max(db_mtime, wal_mtime) / 1_000_000)
+
     if not requests:
         result = {
             "id": cid,
             "latest": None,
             "totals": None,
             "turns": [],
-            "mtimeMs": int(db_mtime / 1_000_000),
+            "mtimeMs": mtime_ms,
         }
         with _CONV_CACHE_LOCK:
-            _CONV_CACHE[cid] = (db_mtime, wal_mtime, result)
+            _CONV_CACHE[cid] = (db_mtime, wal_mtime, wal_size, result)
         return result
+
+    if prev_reqs >= 0 and len(requests) > prev_reqs:
+        mtime_ms = max(mtime_ms, int(time.time() * 1000))
 
     latest = requests[-1]
     turns = group_by_turns(requests, user_steps)
@@ -337,12 +349,12 @@ def inspect_conversation(cid: str) -> dict | None:
         "latest": latest,
         "totals": totals,
         "turns": turns,
-        "mtimeMs": int(db_mtime / 1_000_000),
+        "mtimeMs": mtime_ms,
     }
     with _CONV_CACHE_LOCK:
         if len(_CONV_CACHE) > 128:
             _CONV_CACHE.clear()
-        _CONV_CACHE[cid] = (db_mtime, wal_mtime, result)
+        _CONV_CACHE[cid] = (db_mtime, wal_mtime, wal_size, result)
     return result
 
 
@@ -1179,6 +1191,10 @@ class QuotaTracker:
         out = dict(metrics) if metrics else {
             "id": cid, "latest": None, "totals": None, "turns": [], "mtimeMs": pending_mtime,
         }
+        if still_pending:
+            out["mtimeMs"] = max(int(out.get("mtimeMs") or 0), pending_mtime)
+        elif newly_bound:
+            out["mtimeMs"] = max(int(out.get("mtimeMs") or 0), int(time.time() * 1000))
         out["turns"] = turns_out
         if cid_has_3p is not None:
             out["_has3pQuota"] = cid_has_3p
