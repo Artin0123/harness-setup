@@ -2,7 +2,7 @@
 // @name         agy-metrics Remote Control 內嵌上下文監控
 // @namespace    https://github.com/Artin0123/harness-setup
 // @version      2.4.2
-// @description  在 antigravity.google.com 對話框模型選擇器右側內嵌上下文進度環按鈕，即時顯示對話統計與雙週期 (5h / weekly) 額度，支援手機橫向滑動、動態高度貼合標題欄與區網主機 IP 連線（連接本機或區網 agy-metrics；支援跨網域 iframe 與 Google Trusted Types）。
+// @description  在 antigravity.google.com 對話框模型選擇器右側內嵌上下文進度環按鈕，即時顯示對話統計與請求前額度，支援手機橫向滑動、動態高度貼合標題欄與區網主機 IP 連線（連接本機或區網 agy-metrics；支援跨網域 iframe 與 Google Trusted Types）。
 // @updateURL    https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @downloadURL  https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @match        https://antigravity.google.com/*
@@ -416,9 +416,7 @@
     conversation: cid ? { id: cid } : null,
     metrics: null,
     accountEmail: '',
-    quota: quota
-      ? { ...quota, total5hPct: null, totalWeeklyPct: null }
-      : { total5hPct: null, totalWeeklyPct: null },
+    quota: quota || { error: null, has3pQuota: false },
   });
 
   const normalizeActiveData = (data) => {
@@ -802,15 +800,10 @@
       )
     );
 
-    const fmtDeltaPct = (v) => {
+    const fmtPct = (v) => {
       if (v == null) return '—';
       const r = Math.round((Number(v) + Number.EPSILON) * 100) / 100;
       return `${r.toFixed(2)}%`;
-    };
-
-    const renderQuotaCell = (tr) => {
-      const v = tr.quotaPct != null ? tr.quotaPct : (tr.quota5hPct != null ? tr.quota5hPct : tr.quotaWeeklyPct);
-      return fmtDeltaPct(v);
     };
 
     const tableHead = h('div', { className: 'table-head' },
@@ -843,7 +836,7 @@
                 h('td', null, tr.tps ? tr.tps.toFixed(1) : '—'),
                 h('td', null, tr.totalIn != null ? `${fmtTok(tr.totalIn)} (${fmtTok(tr.cachedIn)})` : '—'),
                 h('td', null, tr.totalOut != null ? fmtTok(tr.totalOut) : '—'),
-                h('td', null, renderQuotaCell(tr))
+                h('td', null, fmtPct(tr.quotaPct))
               )
             )
             : [h('tr', null, h('td', { colspan: '7' }, '尚無請求紀錄'))]

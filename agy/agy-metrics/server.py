@@ -1144,12 +1144,7 @@ class QuotaTracker:
                 wconn.close()
 
         def _pct(qmap: dict, model_name: str) -> float | None:
-            fam = model_family(model_name)
-            val = qmap.get(fam)
-            if val is None:
-                val = qmap.get(f"{fam}-5h")
-            if val is None:
-                val = qmap.get(f"{fam}-weekly")
+            val = qmap.get(model_family(model_name))
             return round(val * 100.0, 4) if val is not None else None
 
         base_model = ((metrics or {}).get("latest") or {}).get("model") or "Gemini"
