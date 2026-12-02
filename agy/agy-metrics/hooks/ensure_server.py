@@ -10,7 +10,6 @@ import subprocess
 import sys
 import time
 import traceback
-import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -60,21 +59,6 @@ def stop_server(port: int) -> None:
         urllib.request.urlopen(req, timeout=2).read()
     except Exception:
         pass
-
-
-def needs_ls_restart(port: int) -> bool:
-    """Return True if a running server has a stale/missing ANTIGRAVITY_LS_ADDRESS."""
-    curr_ls = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
-    if not curr_ls:
-        return False
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=0.5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return data.get("ls_address", "") != curr_ls
-    except urllib.error.HTTPError:
-        return True
-    except Exception:
-        return False
 
 
 def spawn_detached(script_args: list[str]) -> None:
@@ -385,14 +369,6 @@ def main(argv: list[str] | None = None) -> None:
     if args.stop:
         stop_server(PORT)
         return
-
-    if is_listening(PORT) and needs_ls_restart(PORT):
-        _log(f"LS address changed to {os.environ.get('ANTIGRAVITY_LS_ADDRESS')!r}; restarting server")
-        stop_server(PORT)
-        for _ in range(20):
-            if not is_listening(PORT):
-                break
-            time.sleep(0.05)
 
     if not is_listening(PORT):
         server_py = Path(__file__).resolve().parent.parent / "server.py"

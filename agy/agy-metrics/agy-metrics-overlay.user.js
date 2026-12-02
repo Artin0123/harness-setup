@@ -762,8 +762,9 @@
     const convId = lastData.conversation?.id || '';
     const accountEmail = lastData.accountEmail || '';
     const displayErr = q.error || '';
-    const turnQuotaKey = turns.map((tr) => `${tr.pending ? 1 : 0}:${tr.requestCount ?? ''}:${tr.time || ''}:${tr.quota5hPct ?? ''}:${tr.quotaWeeklyPct ?? ''}`).join(',');
-    const renderKey = `${convId}|${m?.mtimeMs || 0}|${t?.requests || 0}|${l?.model || ''}|${accountEmail}|${l?.contextTokens ?? ''}|${l?.maxContextTokens ?? ''}|${turnQuotaKey}|${displayErr}`;
+    const has3pQuota = Boolean(q.has3pQuota);
+    const turnQuotaKey = turns.map((tr) => `${tr.pending ? 1 : 0}:${tr.requestCount ?? ''}:${tr.time || ''}:${tr.quotaPct ?? ''}`).join(',');
+    const renderKey = `${convId}|${m?.mtimeMs || 0}|${t?.requests || 0}|${l?.model || ''}|${accountEmail}|${l?.contextTokens ?? ''}|${l?.maxContextTokens ?? ''}|${has3pQuota}|${turnQuotaKey}|${displayErr}`;
     if (renderKey === lastRenderKey) return;
     lastRenderKey = renderKey;
     lastHostPromptKey = '';
@@ -807,9 +808,9 @@
       return `${r.toFixed(2)}%`;
     };
 
-    const renderDeltaCell = (dWk, d5h) => {
-      if (dWk == null && d5h == null) return '—';
-      return `${fmtDeltaPct(dWk)} / ${fmtDeltaPct(d5h)}`;
+    const renderQuotaCell = (tr) => {
+      const v = tr.quotaPct != null ? tr.quotaPct : (tr.quota5hPct != null ? tr.quota5hPct : tr.quotaWeeklyPct);
+      return fmtDeltaPct(v);
     };
 
     const tableHead = h('div', { className: 'table-head' },
@@ -823,7 +824,7 @@
             h('th', null, 'TPS'),
             h('th', null, '輸入 (已快取)'),
             h('th', null, '輸出'),
-            h('th', null, '請求前額度 (5h / weekly)')
+            h('th', null, has3pQuota ? '請求前額度 (5h)' : '請求前額度')
           )
         )
       )
@@ -842,7 +843,7 @@
                 h('td', null, tr.tps ? tr.tps.toFixed(1) : '—'),
                 h('td', null, tr.totalIn != null ? `${fmtTok(tr.totalIn)} (${fmtTok(tr.cachedIn)})` : '—'),
                 h('td', null, tr.totalOut != null ? fmtTok(tr.totalOut) : '—'),
-                h('td', null, renderDeltaCell(tr.quota5hPct, tr.quotaWeeklyPct))
+                h('td', null, renderQuotaCell(tr))
               )
             )
             : [h('tr', null, h('td', { colspan: '7' }, '尚無請求紀錄'))]

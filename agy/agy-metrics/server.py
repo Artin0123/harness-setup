@@ -8,7 +8,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import sqlite3
 import subprocess
 import threading
@@ -25,14 +24,13 @@ BASE_DIR = Path.home() / ".gemini" / "antigravity-cli"
 PLUGIN_DATA_DIR = BASE_DIR / "plugin_data" / "agy-metrics"
 QUOTA_DB_PATH = PLUGIN_DATA_DIR / "agy_metrics_quota.db"
 CLOUDCODE_BASE = "https://daily-cloudcode-pa.googleapis.com"
+CLOUDCODE_PROJECT = "aicode-consumers"
 USER_AGENT = "antigravity/1.5.20"
 
 # Quota snapshot constants
-QUOTA_WINDOWS = ("5h", "weekly")
 WATCHER_POLL_INTERVAL_SEC = 0.5
 AUTH_CHECK_INTERVAL_SEC = 3.0
 QUOTA_RETRY_DELAYS_SEC = (2.0,)  # max 1 retry, 2s interval
-_LS_ENV_LOCK = threading.Lock()
 _USER_INPUT_STEP_TYPE = 15
 
 
@@ -698,50 +696,17 @@ def model_family(model_name: str) -> str:
     )
 
 
-def parse_quota_groups(groups: list | None) -> dict[str, dict]:
-    """Map API quota groups to {"<family>-<window>": {"remainingFraction", "resetTime"}}."""
-    out: dict[str, dict] = {}
-    for g in groups or []:
-        name = str(g.get("displayName") or g.get("name") or "").lower()
-        if "gemini" in name:
-            family = "gemini"
-        elif any(k in name for k in ("claude", "gpt", "3p")):
-            family = "3p"
-        else:
-            continue
-        for b in g.get("buckets", []):
-            window = b.get("window")
-            frac = b.get("remainingFraction")
-            if frac is None or window not in QUOTA_WINDOWS:
-                continue
-            out.setdefault(
-                f"{family}-{window}",
-                {
-                    "remainingFraction": float(frac),
-                    "resetTime": b.get("resetTime") or "",
-                },
-            )
-    return out
-
-
-def parse_available_models_quota(data: dict | None, is_free: bool = False) -> dict[str, dict]:
-    """Map CloudCode fetchAvailableModels response to {"<family>-<window>": {"remainingFraction", "resetTime"}}."""
-    out: dict[str, dict] = {}
+def parse_available_models_quota(data: dict | None) -> dict[str, float]:
+    """Map CloudCode fetchAvailableModels response to {"gemini": float, "3p": float}."""
+    out: dict[str, float] = {}
     models = (data or {}).get("models")
     if not isinstance(models, dict):
         return out
-    window = "weekly" if is_free else "5h"
     for model_id, info in models.items():
         if not isinstance(info, dict):
             continue
         low = str(model_id).lower()
-        if "gemini" in low:
-            family = "gemini"
-        elif any(k in low for k in ("claude", "opus", "sonnet", "gpt", "3p")):
-            if is_free:
-                continue
-            family = "3p"
-        else:
+        if low.startswith("tab_") or low.endswith("-disabled"):
             continue
         qi = info.get("quotaInfo")
         if not isinstance(qi, dict):
@@ -749,13 +714,8 @@ def parse_available_models_quota(data: dict | None, is_free: bool = False) -> di
         frac = qi.get("remainingFraction")
         if frac is None:
             continue
-        out.setdefault(
-            f"{family}-{window}",
-            {
-                "remainingFraction": float(frac),
-                "resetTime": qi.get("resetTime") or "",
-            },
-        )
+        family = "gemini" if "gemini" in low else "3p"
+        out.setdefault(family, float(frac))
     return out
 
 
@@ -884,9 +844,7 @@ class QuotaTracker:
         self._last_fetch_ts: float = 0.0
         self._last_token: str | None = None
         self._last_email: str | None = None
-        self._account_ctx_key: str | None = None
-        self._account_project: str | None = None
-        self._account_is_free: bool = False
+        self._has_3p_quota: bool = False
         self._error: str | None = None
         self._version: int = 0
         self._in_flight_ids: set[int] = set()
@@ -953,9 +911,7 @@ class QuotaTracker:
             self._last_token = tok
             if curr_email:
                 self._last_email = curr_email
-            self._account_ctx_key = None
-            self._account_project = None
-            self._account_is_free = False
+            self._has_3p_quota = False
             self._error = None
             self._version += 1
             return True
@@ -973,72 +929,13 @@ class QuotaTracker:
             return True
         return False
 
-    def _fetch_buckets_from_ls(self) -> dict[str, dict] | None:
-        """Fetch quota groups from the local Antigravity Language Server RPC, or None."""
-        with _LS_ENV_LOCK:
-            ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
-            csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
-        if not ls_addr or not csrf:
-            return None
-        ls_addr = re.sub(r"^localhost(?=:|$)", "127.0.0.1", ls_addr, flags=re.IGNORECASE)
-        try:
-            req = urllib.request.Request(
-                f"http://{ls_addr}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
-                data=b"{}",
-                headers={
-                    "x-antigravity-csrf-token": csrf,
-                    "Content-Type": "application/json",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=3.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            return parse_quota_groups(data.get("response", {}).get("groups")) or None
-        except Exception:
-            return None
-
-    def _load_account_context(self, token: str) -> tuple[str | None, bool]:
-        """Fetch and cache (cloudaicompanionProject, is_free_tier) via loadCodeAssist."""
-        with self._lock:
-            ctx_key = _norm_email(self._last_email) or token
-            if self._account_ctx_key == ctx_key:
-                return self._account_project, self._account_is_free
-
-        try:
-            lca = self._post_v1(
-                "/v1internal:loadCodeAssist",
-                token,
-                {"metadata": {"ideType": "ANTIGRAVITY"}},
-            )
-        except urllib.error.HTTPError as he:
-            if he.code == 401:
-                raise
-            return None, False
-        except Exception:
-            return None, False
-
-        project_id = lca.get("cloudaicompanionProject") or None
-        paid_tier = lca.get("paidTier") if isinstance(lca.get("paidTier"), dict) else {}
-        curr_tier = lca.get("currentTier") if isinstance(lca.get("currentTier"), dict) else {}
-        tier_id = str(paid_tier.get("id") or curr_tier.get("id") or "").lower()
-        paid_name = str(paid_tier.get("name") or "").lower()
-        is_free = (tier_id == "free-tier") or ("starter" in paid_name)
-
-        with self._lock:
-            self._account_ctx_key = ctx_key
-            self._account_project = project_id
-            self._account_is_free = is_free
-        return project_id, is_free
-
-    def _fetch_buckets(self, token: str) -> dict[str, dict]:
-        buckets = self._fetch_buckets_from_ls()
-        if buckets:
-            return buckets
-
-        project_id, is_free = self._load_account_context(token)
-        payload = {"project": project_id} if project_id else {}
-        data = self._post_v1("/v1internal:fetchAvailableModels", token, payload)
-        return parse_available_models_quota(data, is_free=is_free)
+    def _fetch_buckets(self, token: str) -> dict[str, float]:
+        data = self._post_v1(
+            "/v1internal:fetchAvailableModels",
+            token,
+            {"project": CLOUDCODE_PROJECT},
+        )
+        return parse_available_models_quota(data)
 
     def _try_cli_refresh_token(
         self, stale_token: str
@@ -1082,9 +979,7 @@ class QuotaTracker:
             if curr_email:
                 self._last_email = curr_email
             if token_changed or email_changed:
-                self._account_ctx_key = None
-                self._account_project = None
-                self._account_is_free = False
+                self._has_3p_quota = False
 
         if not token:
             with self._lock:
@@ -1122,6 +1017,7 @@ class QuotaTracker:
 
         with self._lock:
             self._error = None
+            self._has_3p_quota = "3p" in buckets
             curr_email = _norm_email(email)
             if curr_email:
                 self._last_email = curr_email
@@ -1165,7 +1061,7 @@ class QuotaTracker:
             with self._lock:
                 self._version += 1
             return False
-        qmap = {k: v["remainingFraction"] for k, v in buckets.items()}
+        qmap = dict(buckets)
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         try:
             conn.execute(
@@ -1247,28 +1143,28 @@ class QuotaTracker:
             finally:
                 wconn.close()
 
-        def _pcts(qmap: dict, model_name: str) -> tuple[float | None, float | None]:
+        def _pct(qmap: dict, model_name: str) -> float | None:
             fam = model_family(model_name)
-            f5h, fwk = qmap.get(f"{fam}-5h"), qmap.get(f"{fam}-weekly")
-            return (
-                round(f5h * 100.0, 4) if f5h is not None else None,
-                round(fwk * 100.0, 4) if fwk is not None else None,
-            )
+            val = qmap.get(fam)
+            if val is None:
+                val = qmap.get(f"{fam}-5h")
+            if val is None:
+                val = qmap.get(f"{fam}-weekly")
+            return round(val * 100.0, 4) if val is not None else None
 
         base_model = ((metrics or {}).get("latest") or {}).get("model") or "Gemini"
         turns_out: list[dict] = []
         for _, _, ttime, exp_no, qmap in reversed(still_pending):
-            q5h, qwk = _pcts(qmap, base_model)
             turns_out.append({
                 "turnNo": exp_no, "pending": True, "requestCount": 1,
                 "durSum": None, "tps": None, "cachedIn": None, "totalIn": None,
-                "totalOut": None, "time": ttime, "quota5hPct": q5h, "quotaWeeklyPct": qwk,
+                "totalOut": None, "time": ttime, "quotaPct": _pct(qmap, base_model),
             })
         for t in db_turns_desc:
             t_obj = dict(t)
             qmap = bound.get(int(t.get("turnNo", 0)))
             if qmap is not None:
-                t_obj["quota5hPct"], t_obj["quotaWeeklyPct"] = _pcts(qmap, t.get("model") or base_model)
+                t_obj["quotaPct"] = _pct(qmap, t.get("model") or base_model)
             turns_out.append(t_obj)
 
         pending_mtime = int(still_pending[-1][1] * 1000) if still_pending else int(time.time() * 1000)
@@ -1283,6 +1179,10 @@ class QuotaTracker:
     def error(self) -> str | None:
         with self._lock:
             return self._error
+
+    def has_3p_quota(self) -> bool:
+        with self._lock:
+            return self._has_3p_quota
 
     def version(self) -> int:
         with self._lock:
@@ -1356,6 +1256,7 @@ def get_active_payload(requested_cid: str = "", force_refresh: bool = False) -> 
         "accountEmail": account_email,
         "quota": {
             "error": QUOTA_TRACKER.error(),
+            "has3pQuota": QUOTA_TRACKER.has_3p_quota(),
         },
     }
 
@@ -1419,55 +1320,20 @@ class Handler(BaseHTTPRequestHandler):
                 "application/json; charset=utf-8",
                 json.dumps({"token": token}).encode("utf-8"),
             )
-        elif parsed.path == "/api/status":
-            with _LS_ENV_LOCK:
-                ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
-            self._send(
-                200,
-                "application/json; charset=utf-8",
-                json.dumps({"ls_address": ls_addr}).encode("utf-8"),
-            )
         else:
             self._send(404, "text/plain; charset=utf-8", b"Not Found")
 
     def do_POST(self):
         path = urlparse(self.path).path
         client_ip = self.client_address[0] if self.client_address else ""
-        if path in ("/api/shutdown", "/api/ls") and client_ip not in (
-            "127.0.0.1",
-            "::1",
-            "::ffff:127.0.0.1",
-        ):
-            self._send(
-                403, "application/json; charset=utf-8", b'{"error":"loopback only"}'
-            )
-            return
         if path == "/api/shutdown":
+            if client_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                self._send(
+                    403, "application/json; charset=utf-8", b'{"error":"loopback only"}'
+                )
+                return
             self._send(200, "application/json; charset=utf-8", b'{"ok":true}')
             threading.Thread(target=self.server.shutdown, daemon=True).start()
-        elif path == "/api/ls":
-            try:
-                length = int(self.headers.get("Content-Length") or "0")
-            except ValueError:
-                length = 0
-            raw = self.rfile.read(min(length, 16384)) if length > 0 else b"{}"
-            try:
-                body = json.loads(raw.decode("utf-8"))
-            except Exception:
-                self._send(400, "application/json; charset=utf-8", b'{"error":"invalid json"}')
-                return
-            ls_addr = str(body.get("ls_address") or "").strip()
-            csrf = str(body.get("csrf_token") or "").strip()
-            if not ls_addr or not csrf:
-                self._send(400, "application/json; charset=utf-8", b'{"error":"missing ls_address or csrf_token"}')
-                return
-            with _LS_ENV_LOCK:
-                os.environ["ANTIGRAVITY_LS_ADDRESS"] = ls_addr
-                os.environ["ANTIGRAVITY_CSRF_TOKEN"] = csrf
-            with QUOTA_TRACKER._lock:
-                QUOTA_TRACKER._error = None
-                QUOTA_TRACKER._version += 1
-            self._send(200, "application/json; charset=utf-8", b'{"ok":true}')
         else:
             self._send(404, "text/plain; charset=utf-8", b"Not Found")
 
@@ -1505,53 +1371,6 @@ def watch_agy_exit(server: ThreadingHTTPServer) -> None:
                 return
 
 
-def _is_port_listening(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.3)
-        return s.connect_ex(("127.0.0.1", port)) == 0
-
-
-def _handoff_or_takeover_sidecar(port: int) -> bool:
-    """When launched as an agy sidecar and port is already in use, hand off LS creds or replace old server.
-
-    Returns True if handoff succeeded and this sidecar process should exit cleanly.
-    """
-    if not _is_port_listening(port):
-        return False
-    ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
-    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-    if ls_addr and csrf:
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/ls",
-            data=json.dumps({"ls_address": ls_addr, "csrf_token": csrf}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
-                if resp.status == 200:
-                    return True
-        except urllib.error.HTTPError as he:
-            if he.code != 404:
-                return True
-        except Exception:
-            return True
-    else:
-        return True
-
-    # Older server without /api/ls: ask it to shut down so we can take over with LS env.
-    try:
-        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/shutdown", method="POST")
-        urllib.request.urlopen(req, timeout=2.0).read()
-    except Exception:
-        pass
-    for _ in range(20):
-        if not _is_port_listening(port):
-            break
-        time.sleep(0.05)
-    return False
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
@@ -1560,19 +1379,11 @@ def main():
     )
     parser.add_argument("--port", type=int, default=47891)
     parser.add_argument(
-        "--sidecar",
-        action="store_true",
-        help="Launched by agy as a sidecar; hand off LS credentials if server is already listening",
-    )
-    parser.add_argument(
         "--no-watch-exit",
         action="store_true",
         help="Do not exit when agy stops running",
     )
     args = parser.parse_args()
-    if args.sidecar and _handoff_or_takeover_sidecar(args.port):
-        print(f"[agy-metrics] handed off LS credentials to 127.0.0.1:{args.port}", flush=True)
-        return
     host = "0.0.0.0" if args.lan else args.host
     start_quota_watcher()
     server = ThreadingHTTPServer((host, args.port), Handler)

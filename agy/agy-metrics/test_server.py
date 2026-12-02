@@ -39,12 +39,6 @@ def _pb_bytes(field_num: int, payload: bytes) -> bytes:
 
 
 class TestServerCore(unittest.TestCase):
-    def setUp(self):
-        # Prevent unit tests from accidentally calling live local Language Server if running
-        self._ls_patcher = mock.patch.object(server.QuotaTracker, "_fetch_buckets_from_ls", return_value=None)
-        self._ls_patcher.start()
-        self.addCleanup(self._ls_patcher.stop)
-
     def test_is_valid_cid(self):
         self.assertTrue(server.is_valid_cid("cf242d80-cc7d-4cfe-897c-9ce8cfc8ccd3"))
         self.assertTrue(server.is_valid_cid("abc_123-XYZ"))
@@ -324,12 +318,7 @@ class TestServerCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
             cid = "c0000000-0000-0000-0000-000000000001"
-            buckets = {
-                "gemini-5h": {"remainingFraction": 0.92, "resetTime": "2099-01-01T05:00:00Z"},
-                "gemini-weekly": {"remainingFraction": 0.85, "resetTime": "2099-01-07T00:00:00Z"},
-                "3p-5h": {"remainingFraction": 0.60, "resetTime": "2099-01-01T05:00:00Z"},
-                "3p-weekly": {"remainingFraction": 0.70, "resetTime": "2099-01-07T00:00:00Z"},
-            }
+            buckets = {"gemini": 0.92, "3p": 0.60}
             tok = ("tok-1", "2099-01-01T00:00:00Z", "u@test")
             with mock.patch.object(server, "inspect_conversation", return_value=None):
                 row_id = qt.record_pending_turn(cid, self.T0, "12/01 14:00")
@@ -344,8 +333,7 @@ class TestServerCore(unittest.TestCase):
             self.assertEqual(len(pending_res["turns"]), 1)
             self.assertTrue(pending_res["turns"][0]["pending"])
             self.assertEqual(pending_res["turns"][0]["requestCount"], 1)
-            self.assertAlmostEqual(pending_res["turns"][0]["quota5hPct"], 92.0, places=4)
-            self.assertAlmostEqual(pending_res["turns"][0]["quotaWeeklyPct"], 85.0, places=4)
+            self.assertAlmostEqual(pending_res["turns"][0]["quotaPct"], 92.0, places=4)
 
             # Once DB writes turn 1 with Claude model, it binds and picks 3p quota
             db_metrics = {
@@ -357,8 +345,7 @@ class TestServerCore(unittest.TestCase):
             bound_res = qt.resolve_and_attach_turns(cid, db_metrics)
             self.assertEqual(len(bound_res["turns"]), 1)
             self.assertNotIn("pending", bound_res["turns"][0])
-            self.assertAlmostEqual(bound_res["turns"][0]["quota5hPct"], 60.0, places=4)
-            self.assertAlmostEqual(bound_res["turns"][0]["quotaWeeklyPct"], 70.0, places=4)
+            self.assertAlmostEqual(bound_res["turns"][0]["quotaPct"], 60.0, places=4)
 
     def test_pending_turn_uses_previous_conversation_model_family(self):
         with tempfile.TemporaryDirectory() as td:
@@ -372,12 +359,7 @@ class TestServerCore(unittest.TestCase):
             }
             with mock.patch.object(server, "inspect_conversation", return_value=db_metrics):
                 row_id = qt.record_pending_turn(cid, self.T0, "12/01 14:02")
-            buckets = {
-                "gemini-5h": {"remainingFraction": 0.90, "resetTime": ""},
-                "gemini-weekly": {"remainingFraction": 0.95, "resetTime": ""},
-                "3p-5h": {"remainingFraction": 0.42, "resetTime": ""},
-                "3p-weekly": {"remainingFraction": 0.88, "resetTime": ""},
-            }
+            buckets = {"gemini": 0.90, "3p": 0.42}
             with mock.patch.object(server, "read_oauth_token", return_value=("tok", "", "u@test")), \
                  mock.patch.object(qt, "_fetch_buckets", return_value=buckets):
                 self.assertTrue(qt.fetch_for_pending(row_id))
@@ -386,8 +368,7 @@ class TestServerCore(unittest.TestCase):
             self.assertEqual(len(res["turns"]), 2)
             self.assertTrue(res["turns"][0]["pending"])
             self.assertEqual(res["turns"][0]["requestCount"], 1)
-            self.assertAlmostEqual(res["turns"][0]["quota5hPct"], 42.0, places=4)
-            self.assertAlmostEqual(res["turns"][0]["quotaWeeklyPct"], 88.0, places=4)
+            self.assertAlmostEqual(res["turns"][0]["quotaPct"], 42.0, places=4)
 
     def test_cancelled_pending_turn_does_not_misalign_or_stick(self):
         with tempfile.TemporaryDirectory() as td:
@@ -397,8 +378,8 @@ class TestServerCore(unittest.TestCase):
                 r_cancelled = qt.record_pending_turn(cid, self.T0, "12/01 14:00")
                 r_real = qt.record_pending_turn(cid, self.T0 + 300, "12/01 14:05")
 
-            b_cancelled = {"gemini-5h": {"remainingFraction": 0.90, "resetTime": ""}, "gemini-weekly": {"remainingFraction": 0.90, "resetTime": ""}}
-            b_real = {"gemini-5h": {"remainingFraction": 0.77, "resetTime": ""}, "gemini-weekly": {"remainingFraction": 0.88, "resetTime": ""}}
+            b_cancelled = {"gemini": 0.90}
+            b_real = {"gemini": 0.77}
             with mock.patch.object(server, "read_oauth_token", return_value=("tok", "", "u@test")):
                 with mock.patch.object(qt, "_fetch_buckets", return_value=b_cancelled):
                     self.assertTrue(qt.fetch_for_pending(r_cancelled))
@@ -414,12 +395,11 @@ class TestServerCore(unittest.TestCase):
             res = qt.resolve_and_attach_turns(cid, db_metrics)
             self.assertEqual(len(res["turns"]), 1)
             self.assertNotIn("pending", res["turns"][0])
-            self.assertAlmostEqual(res["turns"][0]["quota5hPct"], 77.0, places=4)
-            self.assertAlmostEqual(res["turns"][0]["quotaWeeklyPct"], 88.0, places=4)
+            self.assertAlmostEqual(res["turns"][0]["quotaPct"], 77.0, places=4)
             # Subsequent calls keep the exact same clean state
             res2 = qt.resolve_and_attach_turns(cid, db_metrics)
             self.assertEqual(len(res2["turns"]), 1)
-            self.assertAlmostEqual(res2["turns"][0]["quota5hPct"], 77.0, places=4)
+            self.assertAlmostEqual(res2["turns"][0]["quotaPct"], 77.0, places=4)
 
     def test_quota_retry_config_and_failure_stops_cleanly(self):
         self.assertEqual(server.QUOTA_RETRY_DELAYS_SEC, (2.0,))
@@ -472,11 +452,6 @@ class TestServerCore(unittest.TestCase):
     def test_fetch_buckets_from_cloudcode_available_models_pro_and_free(self):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
-            lca_pro = {
-                "cloudaicompanionProject": "aicode-consumers",
-                "currentTier": {"id": "free-tier"},
-                "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
-            }
             fam_pro = {
                 "models": {
                     "tab_jump_flash_lite_preview": {"quotaInfo": {"remainingFraction": 1}},
@@ -484,91 +459,46 @@ class TestServerCore(unittest.TestCase):
                     "claude-opus-5-5-medium": {"quotaInfo": {"remainingFraction": 0.90, "resetTime": "2026-11-30T13:30:00Z"}},
                 }
             }
-            calls = []
-
-            def fake_post(path, tok, payload):
-                calls.append((path, payload))
-                if path == "/v1internal:loadCodeAssist":
-                    return lca_pro
-                return fam_pro
-
             with mock.patch.object(server, "read_oauth_token", return_value=("fake-tok-pro", "2099-01-01T00:00:00Z", "pro@test")), \
-                 mock.patch.object(qt, "_post_v1", side_effect=fake_post):
+                 mock.patch.object(qt, "_post_v1", return_value=fam_pro) as post_mock:
                 buckets = qt._fetch_snapshot(bypass_cooldown=True)
-                # Second call should reuse cached loadCodeAssist context (even after first _fetch_snapshot)
-                buckets2 = qt._fetch_snapshot(bypass_cooldown=True)
 
-            self.assertEqual(calls, [
-                ("/v1internal:loadCodeAssist", {"metadata": {"ideType": "ANTIGRAVITY"}}),
-                ("/v1internal:fetchAvailableModels", {"project": "aicode-consumers"}),
-                ("/v1internal:fetchAvailableModels", {"project": "aicode-consumers"}),
-            ])
-            self.assertIn("gemini-5h", buckets)
-            self.assertIn("3p-5h", buckets)
-            self.assertNotIn("gemini-weekly", buckets)
-            self.assertAlmostEqual(buckets["gemini-5h"]["remainingFraction"], 0.75, places=6)
-            self.assertAlmostEqual(buckets["3p-5h"]["remainingFraction"], 0.90, places=6)
-            self.assertEqual(buckets, buckets2)
+            post_mock.assert_called_once_with(
+                "/v1internal:fetchAvailableModels",
+                "fake-tok-pro",
+                {"project": "aicode-consumers"},
+            )
+            self.assertAlmostEqual(buckets["gemini"], 0.75, places=6)
+            self.assertAlmostEqual(buckets["3p"], 0.90, places=6)
+            self.assertTrue(qt.has_3p_quota())
 
-            # Switch to free account -> sync_auth_state clears cache
-            with qt._lock:
-                qt._last_token = "fake-tok-pro"
-                qt._last_email = "pro@test"
-            with mock.patch.object(server, "read_oauth_token", return_value=("fake-tok-free", "", "free@test")):
-                self.assertTrue(qt.sync_auth_state())
-
-            lca_free = {
-                "cloudaicompanionProject": "aicode-consumers",
-                "currentTier": {"id": "free-tier"},
-                "paidTier": {"id": "free-tier", "name": "Antigravity Starter Quota"},
-            }
+            # Free account (claude-*-disabled + quotaInfo=None) -> has_3p_quota() is False
             fam_free = {
                 "models": {
                     "tab_flash_lite_preview": {"quotaInfo": {"remainingFraction": 1}},
-                    "gemini-4-hydrogen-sonar": {"quotaInfo": {"remainingFraction": 0.788208, "resetTime": "2026-12-09T13:54:00Z"}},
-                    "claude-opus-5-5-medium": {"quotaInfo": {"remainingFraction": 1}},
+                    "claude-opus-5-5-disabled": {"quotaInfo": None},
+                    "claude-sonnet-5-5-disabled": {"quotaInfo": None},
+                    "gemini-4-hydrogen-sonar": {"quotaInfo": {"remainingFraction": 0.6533544, "resetTime": "2026-12-09T13:54:00Z"}},
                 }
             }
-            calls.clear()
+            with mock.patch.object(server, "read_oauth_token", return_value=("fake-tok-free", "2099-01-01T00:00:00Z", "free@test")), \
+                 mock.patch.object(qt, "_post_v1", return_value=fam_free):
+                free_buckets = qt._fetch_snapshot(bypass_cooldown=True)
 
-            def fake_post_free(path, tok, payload):
-                calls.append((path, payload))
-                if path == "/v1internal:loadCodeAssist":
-                    return lca_free
-                return fam_free
-
-            with mock.patch.object(qt, "_post_v1", side_effect=fake_post_free):
-                free_buckets = qt._fetch_buckets("fake-tok-free")
-
-            self.assertEqual(calls, [
-                ("/v1internal:loadCodeAssist", {"metadata": {"ideType": "ANTIGRAVITY"}}),
-                ("/v1internal:fetchAvailableModels", {"project": "aicode-consumers"}),
-            ])
-            self.assertEqual(list(free_buckets.keys()), ["gemini-weekly"])
-            self.assertAlmostEqual(free_buckets["gemini-weekly"]["remainingFraction"], 0.788208, places=6)
-            self.assertEqual(free_buckets["gemini-weekly"]["resetTime"], "2026-12-09T13:54:00Z")
-
-    def test_fetch_buckets_from_ls_free_single_bucket_short_circuits(self):
-        with tempfile.TemporaryDirectory() as td:
-            qt = server.QuotaTracker(Path(td) / "quota.db")
-            ls_single = {"gemini-weekly": {"remainingFraction": 0.80, "resetTime": "2026-12-09T13:54:00Z"}}
-            with mock.patch.object(qt, "_fetch_buckets_from_ls", return_value=ls_single), \
-                 mock.patch.object(qt, "_post_v1") as post_mock:
-                buckets = qt._fetch_buckets("fake-tok")
-            self.assertEqual(buckets, ls_single)
-            post_mock.assert_not_called()
+            self.assertEqual(list(free_buckets.keys()), ["gemini"])
+            self.assertAlmostEqual(free_buckets["gemini"], 0.6533544, places=6)
+            self.assertFalse(qt.has_3p_quota())
 
     def test_token_expired_auto_refreshes_transparently(self):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
             fake_401 = urllib.error.HTTPError(
-                url="https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+                url="https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
                 code=401,
                 msg="Unauthorized",
                 hdrs=None,
                 fp=None,
             )
-            fake_lca = {"cloudaicompanionProject": "aicode-consumers", "paidTier": {"id": "g1-pro-tier"}}
             fake_models = {
                 "models": {
                     "gemini-4-hydrogen-sonar": {"quotaInfo": {"remainingFraction": 0.95, "resetTime": "2099-01-01T00:00:00Z"}}
@@ -581,7 +511,7 @@ class TestServerCore(unittest.TestCase):
             ]
             with mock.patch.object(server, "read_oauth_token", side_effect=tokens), \
                  mock.patch.object(server, "trigger_agy_token_refresh", return_value=True) as cli_mock, \
-                 mock.patch.object(qt, "_post_v1", side_effect=[fake_401, fake_lca, fake_models]):
+                 mock.patch.object(qt, "_post_v1", side_effect=[fake_401, fake_models]):
                 self.assertTrue(qt.refresh(force=True))
                 cli_mock.assert_called_once()
                 self.assertIsNone(qt.error())
@@ -591,7 +521,7 @@ class TestServerCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
             fake_401 = urllib.error.HTTPError(
-                url="https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+                url="https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
                 code=401,
                 msg="Unauthorized",
                 hdrs=None,
@@ -610,66 +540,18 @@ class TestServerCore(unittest.TestCase):
                 self.assertFalse(qt.refresh(force=True))
                 post_mock.assert_not_called()
 
-            fake_lca = {"cloudaicompanionProject": "aicode-consumers", "paidTier": {"id": "g1-pro-tier"}}
             fake_models = {
                 "models": {
                     "gemini-4-hydrogen-sonar": {"quotaInfo": {"remainingFraction": 0.95, "resetTime": "2099-01-01T00:00:00Z"}}
                 }
             }
             with mock.patch.object(server, "read_oauth_token", return_value=("ya29.fresh", "2099-01-01T00:00:00Z", "u@test")), \
-                 mock.patch.object(qt, "_post_v1", side_effect=[fake_lca, fake_models]):
+                 mock.patch.object(qt, "_post_v1", return_value=fake_models):
                 self.assertTrue(qt.has_auth_change())
                 self.assertTrue(qt.refresh(force=True))
                 self.assertIsNone(qt.error())
                 self.assertEqual(qt.version(), 1)
                 self.assertFalse(qt.has_auth_change())
-
-    def test_fetch_buckets_from_ls_success(self):
-        # Stop default patch to test _fetch_buckets_from_ls directly
-        self._ls_patcher.stop()
-        with tempfile.TemporaryDirectory() as td:
-            qt = server.QuotaTracker(Path(td) / "quota.db")
-            ls_payload = {
-                "response": {
-                    "groups": [
-                        {
-                            "name": "Gemini Models",
-                            "buckets": [
-                                {"window": "5h", "remainingFraction": 0.88, "resetTime": "2026-11-30T14:30:51Z"},
-                                {"window": "weekly", "remainingFraction": 0.091, "resetTime": "2026-12-03T07:09:40Z"},
-                            ]
-                        },
-                        {
-                            "name": "Claude and GPT models",
-                            "buckets": [
-                                {"window": "5h", "remainingFraction": 0.407, "resetTime": "2026-11-30T14:33:04Z"},
-                                {"window": "weekly", "remainingFraction": 0.703, "resetTime": "2026-12-07T07:11:03Z"},
-                            ]
-                        }
-                    ]
-                }
-            }
-            fake_resp = mock.MagicMock()
-            fake_resp.read.return_value = json.dumps(ls_payload).encode("utf-8")
-            fake_resp.__enter__.return_value = fake_resp
-            fake_resp.__exit__.return_value = None
-
-            with mock.patch.dict("os.environ", {"ANTIGRAVITY_LS_ADDRESS": "localhost:49007", "ANTIGRAVITY_CSRF_TOKEN": "test-csrf"}), \
-                 mock.patch("urllib.request.urlopen", return_value=fake_resp) as urlopen_mock:
-                buckets = qt._fetch_buckets_from_ls()
-
-            req_arg = urlopen_mock.call_args.args[0]
-            self.assertTrue(req_arg.full_url.startswith("http://127.0.0.1:49007/"))
-
-            self.assertIsNotNone(buckets)
-            self.assertIn("gemini-5h", buckets)
-            self.assertIn("gemini-weekly", buckets)
-            self.assertIn("3p-5h", buckets)
-            self.assertIn("3p-weekly", buckets)
-            self.assertAlmostEqual(buckets["gemini-5h"]["remainingFraction"], 0.88, places=3)
-            self.assertAlmostEqual(buckets["gemini-weekly"]["remainingFraction"], 0.091, places=3)
-            self.assertAlmostEqual(buckets["3p-5h"]["remainingFraction"], 0.407, places=3)
-            self.assertAlmostEqual(buckets["3p-weekly"]["remainingFraction"], 0.703, places=3)
 
     def test_http_routes_backend_only(self):
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
@@ -682,29 +564,6 @@ class TestServerCore(unittest.TestCase):
                 body = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(body, {"service": "agy-metrics", "status": "ok"})
                 self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "*")
-
-            with mock.patch.dict("os.environ", {"ANTIGRAVITY_LS_ADDRESS": "localhost:33276"}):
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3) as resp:
-                    self.assertEqual(resp.status, 200)
-                    self.assertEqual(json.loads(resp.read().decode("utf-8")), {"ls_address": "localhost:33276"})
-
-            with mock.patch.dict("os.environ", {"ANTIGRAVITY_LS_ADDRESS": "", "ANTIGRAVITY_CSRF_TOKEN": ""}):
-                ls_req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/ls",
-                    data=json.dumps({"ls_address": "localhost:55555", "csrf_token": "csrf-xyz"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(ls_req, timeout=3) as resp:
-                    self.assertEqual(resp.status, 200)
-                    self.assertEqual(json.loads(resp.read().decode("utf-8")), {"ok": True})
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3) as resp:
-                    self.assertEqual(json.loads(resp.read().decode("utf-8")), {"ls_address": "localhost:55555"})
-
-                with mock.patch.dict("os.environ", {"ANTIGRAVITY_LS_ADDRESS": "localhost:66666", "ANTIGRAVITY_CSRF_TOKEN": "csrf-abc"}):
-                    self.assertTrue(server._handoff_or_takeover_sidecar(port))
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3) as resp:
-                        self.assertEqual(json.loads(resp.read().decode("utf-8")), {"ls_address": "localhost:66666"})
 
             # Test CORS preflight (OPTIONS)
             opt_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/active", method="OPTIONS")
@@ -806,25 +665,6 @@ class TestEnsureServer(unittest.TestCase):
     def test_get_latest_conversation_missing_db_returns_empty(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             self.assertEqual(self.es.get_latest_conversation(Path(tmpdir) / "missing.db"), ("", ""))
-
-    def test_needs_ls_restart_detects_changed_or_missing_status(self):
-        fake_resp = mock.MagicMock()
-        fake_resp.read.return_value = json.dumps({"ls_address": "localhost:11111"}).encode("utf-8")
-        fake_resp.__enter__.return_value = fake_resp
-        fake_resp.__exit__.return_value = None
-
-        with mock.patch.dict("os.environ", {"ANTIGRAVITY_LS_ADDRESS": "localhost:11111"}), \
-             mock.patch("urllib.request.urlopen", return_value=fake_resp):
-            self.assertFalse(self.es.needs_ls_restart(47891))
-
-        with mock.patch.dict("os.environ", {"ANTIGRAVITY_LS_ADDRESS": "localhost:22222"}), \
-             mock.patch("urllib.request.urlopen", return_value=fake_resp):
-            self.assertTrue(self.es.needs_ls_restart(47891))
-
-        err_404 = urllib.error.HTTPError("http://127.0.0.1:47891/api/status", 404, "Not Found", None, None)
-        with mock.patch.dict("os.environ", {"ANTIGRAVITY_LS_ADDRESS": "localhost:22222"}), \
-             mock.patch("urllib.request.urlopen", side_effect=err_404):
-            self.assertTrue(self.es.needs_ls_restart(47891))
 
     def test_get_active_user_email_from_token_file(self):
         with tempfile.TemporaryDirectory() as tmpdir:
