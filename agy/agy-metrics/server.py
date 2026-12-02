@@ -794,7 +794,14 @@ class ConversationStepWatcher:
         found: list[tuple[str, Path, tuple[int, int, int, int]]] = []
         for cid, p in db_paths.items():
             db_m, db_s = stats.get(p.name, (0, 0))
-            wal_m, wal_s = stats.get(p.name + "-wal", (0, 0))
+            wal_name = p.name + "-wal"
+            wal_m, wal_s = stats.get(wal_name, (0, 0))
+            if wal_name in stats:
+                try:
+                    with p.with_name(wal_name).open("rb") as wf:
+                        wal_s = wf.seek(0, os.SEEK_END)
+                except OSError:
+                    pass
             found.append((cid, p, (db_m, db_s, wal_m, wal_s)))
         return found
 
