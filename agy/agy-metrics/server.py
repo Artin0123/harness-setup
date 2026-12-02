@@ -33,8 +33,7 @@ WATCHER_POLL_INTERVAL_SEC = 0.5
 AUTH_CHECK_INTERVAL_SEC = 3.0
 QUOTA_RETRY_DELAYS_SEC = (2.0,)  # max 1 retry, 2s interval
 _LS_ENV_LOCK = threading.Lock()
-_CASCADE_SEND_RE = re.compile(r"cascade_id:([A-Za-z0-9_-]{8,64})\b")
-_LOG_TS_RE = re.compile(r"^[IWEF](\d{2})(\d{2}) (\d{2}:\d{2})")
+_USER_INPUT_STEP_TYPE = 15
 
 
 # ---------------------------------------------------------------------------
@@ -760,67 +759,105 @@ def parse_available_models_quota(data: dict | None, is_free: bool = False) -> di
     return out
 
 
-class CliLogTailer:
-    """Incrementally tails agy cli-*.log files for SEND_USER_CASCADE_MESSAGE_LATENCY events."""
+class ConversationStepWatcher:
+    """Watches conversations/*.db (including -wal) for newly written user input steps (step_type=15)."""
 
-    def __init__(self, log_dir: Path | None = None):
-        self.log_dir = log_dir
-        self._offsets: dict[Path, int] = {}
+    def __init__(self, conv_dir: Path | None = None):
+        self.conv_dir = conv_dir
+        self._sigs: dict[str, tuple[int, int, int, int]] = {}
+        self._max_idx: dict[str, int] = {}
 
     def _dir(self) -> Path:
-        return self.log_dir or (BASE_DIR / "log")
+        return self.conv_dir or (BASE_DIR / "conversations")
 
-    def _scan_logs(self) -> list[tuple[Path, int]]:
+    def _scan_dbs(self) -> list[tuple[str, Path, tuple[int, int, int, int]]]:
         directory = self._dir()
         if not directory.is_dir():
             return []
-        found: list[tuple[Path, int]] = []
+        stats: dict[str, tuple[int, int]] = {}
+        db_paths: dict[str, Path] = {}
         try:
             with os.scandir(directory) as entries:
                 for e in entries:
-                    if e.name.startswith("cli-") and e.name.endswith(".log"):
-                        try:
-                            found.append((Path(e.path), e.stat().st_size))
-                        except OSError:
-                            pass
+                    try:
+                        st = e.stat()
+                    except OSError:
+                        continue
+                    stats[e.name] = (st.st_mtime_ns, st.st_size)
+                    if e.name.endswith(".db"):
+                        cid = e.name[:-3].lower()
+                        if is_valid_cid(cid):
+                            db_paths[cid] = Path(e.path)
         except OSError:
             return []
+
+        found: list[tuple[str, Path, tuple[int, int, int, int]]] = []
+        for cid, p in db_paths.items():
+            db_m, db_s = stats.get(p.name, (0, 0))
+            wal_m, wal_s = stats.get(p.name + "-wal", (0, 0))
+            found.append((cid, p, (db_m, db_s, wal_m, wal_s)))
         return found
 
+    @staticmethod
+    def _read_max_idx(db_path: Path) -> int:
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+            try:
+                row = con.execute("SELECT COALESCE(MAX(idx), -1) FROM steps").fetchone()
+                return int(row[0]) if row and row[0] is not None else -1
+            finally:
+                con.close()
+        except Exception:
+            return -1
+
+    @staticmethod
+    def _read_new_user_steps(db_path: Path, after_idx: int) -> tuple[list[int], int]:
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+            try:
+                rows = con.execute(
+                    "SELECT idx, step_type FROM steps WHERE idx > ? ORDER BY idx ASC",
+                    (after_idx,),
+                ).fetchall()
+            finally:
+                con.close()
+        except Exception:
+            return [], after_idx
+
+        user_indices: list[int] = []
+        max_idx = after_idx
+        for idx_val, stype in rows:
+            idx_int = int(idx_val)
+            if idx_int > max_idx:
+                max_idx = idx_int
+            if int(stype) == _USER_INPUT_STEP_TYPE:
+                user_indices.append(idx_int)
+        return user_indices, max_idx
+
     def seed_existing(self) -> None:
-        """Seek existing cli-*.log files to EOF so historical sessions are not re-triggered."""
-        for p, size in self._scan_logs():
-            self._offsets[p] = size
+        """Record existing conversations and their latest step index so history is not re-triggered."""
+        for cid, p, sig in self._scan_dbs():
+            self._sigs[cid] = sig
+            self._max_idx[cid] = self._read_max_idx(p)
 
     def poll_events(self) -> list[tuple[str, float, str]]:
-        """Return [(cid, ts, 'MM/DD HH:MM')] for newly appended user message send events."""
-        logs = self._scan_logs()
-        if not logs:
+        """Return [(cid, ts, 'MM/DD HH:MM')] for newly committed user input steps."""
+        dbs = self._scan_dbs()
+        if not dbs:
             return []
         events: list[tuple[str, float, str]] = []
         now = time.time()
-        fallback_str = datetime.fromtimestamp(now).strftime("%m/%d %H:%M")
-        for p, size in logs:
-            prev = self._offsets.get(p, 0)
-            if size < prev:
-                prev = 0
-            if size == prev:
+        tstr = datetime.fromtimestamp(now).strftime("%m/%d %H:%M")
+        for cid, p, sig in dbs:
+            if self._sigs.get(cid) == sig:
                 continue
-            try:
-                with p.open("rb") as f:
-                    f.seek(prev)
-                    chunk = f.read(size - prev)
-                self._offsets[p] = size
-            except OSError:
-                continue
-            for line in chunk.decode("utf-8", errors="ignore").splitlines():
-                if "SEND_USER_CASCADE_MESSAGE_LATENCY" not in line:
-                    continue
-                m = _CASCADE_SEND_RE.search(line)
-                if m:
-                    tm = _LOG_TS_RE.match(line)
-                    tstr = f"{tm.group(1)}/{tm.group(2)} {tm.group(3)}" if tm else fallback_str
-                    events.append((m.group(1).lower(), now, tstr))
+            prev_idx = self._max_idx.get(cid, -1)
+            user_indices, new_max = self._read_new_user_steps(p, prev_idx)
+            self._sigs[cid] = sig
+            if new_max > prev_idx:
+                self._max_idx[cid] = new_max
+            for _ in user_indices:
+                events.append((cid, now, tstr))
         return events
 
 
@@ -1241,14 +1278,14 @@ class QuotaTracker:
 
 
 QUOTA_TRACKER = QuotaTracker(QUOTA_DB_PATH)
-LOG_TAILER = CliLogTailer()
+STEP_WATCHER = ConversationStepWatcher()
 
 
 def start_quota_watcher() -> None:
-    """Background watcher. Tails cli-*.log for user message sends and dispatches non-blocking
-    pre-request quota fetches (with up to 1 retry at 2s on failure).
+    """Background watcher. Polls conversations/*.db for new user input steps (step_type=15)
+    and dispatches non-blocking pre-request quota fetches (with up to 1 retry at 2s on failure).
     """
-    LOG_TAILER.seed_existing()
+    STEP_WATCHER.seed_existing()
 
     def _fetch_worker(row_id: int) -> None:
         try:
@@ -1269,7 +1306,7 @@ def start_quota_watcher() -> None:
             time.sleep(WATCHER_POLL_INTERVAL_SEC)
             try:
                 now = time.time()
-                for cid, ts, tstr in LOG_TAILER.poll_events():
+                for cid, ts, tstr in STEP_WATCHER.poll_events():
                     row_id = QUOTA_TRACKER.record_pending_turn(cid, ts, tstr)
                     threading.Thread(target=_fetch_worker, args=(row_id,), daemon=True).start()
 

@@ -266,54 +266,48 @@ class TestServerCore(unittest.TestCase):
     def _total(self, *row_lists) -> float:
         return sum(r[4] for rows in row_lists for r in rows)
 
-    def test_cli_log_tailer_detects_new_send_events_only(self):
+    def test_conversation_step_watcher_detects_new_user_steps_only(self):
         with tempfile.TemporaryDirectory() as td:
-            log_dir = Path(td)
-            log_file = log_dir / "cli-20261201_140000.log"
+            conv_dir = Path(td)
             cid1 = "aaaaaaaa-0000-0000-0000-000000000001"
             cid2 = "bbbbbbbb-0000-0000-0000-000000000002"
-            log_file.write_text(
-                f"I1201 13:50:00.000000 1 latency_breakdown.go:168] SEND_USER_CASCADE_MESSAGE_LATENCY map[cascade_id:{cid1}]\n",
-                encoding="utf-8",
-            )
-            tailer = server.CliLogTailer(log_dir)
-            tailer.seed_existing()
-            self.assertEqual(tailer.poll_events(), [])
+            db1 = conv_dir / f"{cid1}.db"
+            con1 = sqlite3.connect(str(db1))
+            con1.execute("PRAGMA journal_mode=WAL")
+            con1.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER)")
+            con1.execute("INSERT INTO steps VALUES (0, 15, 3), (1, 132, 3)")
+            con1.commit()
+            con1.close()
 
-            with log_file.open("a", encoding="utf-8") as f:
-                f.write(
-                    f"I1201 14:01:05.123456 2 latency_breakdown.go:168] SEND_USER_CASCADE_MESSAGE_LATENCY map[cascade_id:{cid2}]\n"
-                )
-            events = tailer.poll_events()
+            watcher = server.ConversationStepWatcher(conv_dir)
+            watcher.seed_existing()
+            self.assertEqual(watcher.poll_events(), [])
+
+            # Append a non-user step (132) -> should not trigger
+            con1 = sqlite3.connect(str(db1))
+            con1.execute("INSERT INTO steps VALUES (2, 132, 2)")
+            con1.commit()
+            self.assertEqual(watcher.poll_events(), [])
+
+            # Append a new user input step (15) while connection/WAL is open -> triggers immediately
+            con1.execute("INSERT INTO steps VALUES (3, 15, 3)")
+            con1.commit()
+            events = watcher.poll_events()
+            con1.close()
             self.assertEqual(len(events), 1)
-            self.assertEqual(events[0][0], cid2)
-            self.assertEqual(events[0][2], "12/01 14:01")
-            self.assertEqual(tailer.poll_events(), [])
+            self.assertEqual(events[0][0], cid1)
+            self.assertEqual(watcher.poll_events(), [])
 
-    def test_cli_log_tailer_tracks_active_older_named_log_by_mtime(self):
-        with tempfile.TemporaryDirectory() as td:
-            log_dir = Path(td)
-            active_log = log_dir / "cli-20261201_190000.log"
-            cid = "dddddddd-0000-0000-0000-000000000001"
-            active_log.write_text("", encoding="utf-8")
-            # Create 6 newer-named short-lived logs with older mtime
-            base_ts = time.time() - 100
-            for i in range(6):
-                p = log_dir / f"cli-20261201_20000{i}.log"
-                p.write_text("startup\n", encoding="utf-8")
-                os.utime(p, (base_ts + i, base_ts + i))
-
-            tailer = server.CliLogTailer(log_dir)
-            tailer.seed_existing()
-
-            with active_log.open("a", encoding="utf-8") as f:
-                f.write(
-                    f"I1201 20:20:00.000000 1 latency_breakdown.go:168] SEND_USER_CASCADE_MESSAGE_LATENCY map[cascade_id:{cid}]\n"
-                )
-            os.utime(active_log, (base_ts + 200, base_ts + 200))
-            events = tailer.poll_events()
-            self.assertEqual(len(events), 1)
-            self.assertEqual(events[0][0], cid)
+            # New conversation DB created after seed_existing -> triggers on first user step
+            db2 = conv_dir / f"{cid2}.db"
+            con2 = sqlite3.connect(str(db2))
+            con2.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER)")
+            con2.execute("INSERT INTO steps VALUES (0, 15, 3)")
+            con2.commit()
+            con2.close()
+            events2 = watcher.poll_events()
+            self.assertEqual(len(events2), 1)
+            self.assertEqual(events2[0][0], cid2)
 
     def test_pending_turn_pre_request_quota_and_db_binding(self):
         with tempfile.TemporaryDirectory() as td:
