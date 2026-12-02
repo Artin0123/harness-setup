@@ -1187,14 +1187,12 @@ class QuotaTracker:
                 t_obj["quotaPct"] = _pct(qmap, m_name)
             turns_out.append(t_obj)
 
-        pending_mtime = int(still_pending[-1][1] * 1000) if still_pending else int(time.time() * 1000)
+        pending_mtime = int(still_pending[-1][1] * 1000) if still_pending else 0
         out = dict(metrics) if metrics else {
             "id": cid, "latest": None, "totals": None, "turns": [], "mtimeMs": pending_mtime,
         }
         if still_pending:
             out["mtimeMs"] = max(int(out.get("mtimeMs") or 0), pending_mtime)
-        elif newly_bound:
-            out["mtimeMs"] = max(int(out.get("mtimeMs") or 0), int(time.time() * 1000))
         out["turns"] = turns_out
         if cid_has_3p is not None:
             out["_has3pQuota"] = cid_has_3p
