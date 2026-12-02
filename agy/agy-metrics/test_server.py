@@ -309,6 +309,17 @@ class TestServerCore(unittest.TestCase):
             self.assertEqual(len(events2), 1)
             self.assertEqual(events2[0][0], cid2)
 
+            # Transient read failure must not advance _sigs, so retry succeeds on next poll
+            con2 = sqlite3.connect(str(db2))
+            con2.execute("INSERT INTO steps VALUES (1, 15, 3)")
+            con2.commit()
+            con2.close()
+            with mock.patch.object(watcher, "_read_new_user_steps", return_value=None):
+                self.assertEqual(watcher.poll_events(), [])
+            events3 = watcher.poll_events()
+            self.assertEqual(len(events3), 1)
+            self.assertEqual(events3[0][0], cid2)
+
     def test_pending_turn_pre_request_quota_and_db_binding(self):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")

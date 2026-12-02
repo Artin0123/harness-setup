@@ -811,7 +811,7 @@ class ConversationStepWatcher:
             return -1
 
     @staticmethod
-    def _read_new_user_steps(db_path: Path, after_idx: int) -> tuple[list[int], int]:
+    def _read_new_user_steps(db_path: Path, after_idx: int) -> tuple[list[int], int] | None:
         try:
             con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
             try:
@@ -822,15 +822,17 @@ class ConversationStepWatcher:
             finally:
                 con.close()
         except Exception:
-            return [], after_idx
+            return None
 
         user_indices: list[int] = []
         max_idx = after_idx
         for idx_val, stype in rows:
+            if idx_val is None:
+                continue
             idx_int = int(idx_val)
             if idx_int > max_idx:
                 max_idx = idx_int
-            if int(stype) == _USER_INPUT_STEP_TYPE:
+            if stype is not None and int(stype) == _USER_INPUT_STEP_TYPE:
                 user_indices.append(idx_int)
         return user_indices, max_idx
 
@@ -852,7 +854,10 @@ class ConversationStepWatcher:
             if self._sigs.get(cid) == sig:
                 continue
             prev_idx = self._max_idx.get(cid, -1)
-            user_indices, new_max = self._read_new_user_steps(p, prev_idx)
+            res = self._read_new_user_steps(p, prev_idx)
+            if res is None:
+                continue
+            user_indices, new_max = res
             self._sigs[cid] = sig
             if new_max > prev_idx:
                 self._max_idx[cid] = new_max
