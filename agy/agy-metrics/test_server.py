@@ -295,6 +295,7 @@ class TestServerCore(unittest.TestCase):
             # New conversation DB created after seed_existing -> triggers on first user step
             db2 = conv_dir / f"{cid2}.db"
             con2 = sqlite3.connect(str(db2))
+            con2.execute("PRAGMA journal_mode=WAL")
             con2.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER)")
             con2.execute("INSERT INTO steps VALUES (0, 15, 3)")
             con2.commit()
