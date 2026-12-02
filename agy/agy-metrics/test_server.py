@@ -683,6 +683,24 @@ class TestServerCore(unittest.TestCase):
                     self.assertEqual(resp.status, 200)
                     self.assertEqual(json.loads(resp.read().decode("utf-8")), {"ls_address": "localhost:33276"})
 
+            with mock.patch.dict("os.environ", {"ANTIGRAVITY_LS_ADDRESS": "", "ANTIGRAVITY_CSRF_TOKEN": ""}):
+                ls_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/ls",
+                    data=json.dumps({"ls_address": "localhost:55555", "csrf_token": "csrf-xyz"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(ls_req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(json.loads(resp.read().decode("utf-8")), {"ok": True})
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3) as resp:
+                    self.assertEqual(json.loads(resp.read().decode("utf-8")), {"ls_address": "localhost:55555"})
+
+                with mock.patch.dict("os.environ", {"ANTIGRAVITY_LS_ADDRESS": "localhost:66666", "ANTIGRAVITY_CSRF_TOKEN": "csrf-abc"}):
+                    self.assertTrue(server._handoff_or_takeover_sidecar(port))
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3) as resp:
+                        self.assertEqual(json.loads(resp.read().decode("utf-8")), {"ls_address": "localhost:66666"})
+
             # Test CORS preflight (OPTIONS)
             opt_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/active", method="OPTIONS")
             with urllib.request.urlopen(opt_req, timeout=3) as resp:

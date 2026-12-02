@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -31,6 +32,7 @@ QUOTA_WINDOWS = ("5h", "weekly")
 WATCHER_POLL_INTERVAL_SEC = 0.5
 AUTH_CHECK_INTERVAL_SEC = 3.0
 QUOTA_RETRY_DELAYS_SEC = (2.0,)  # max 1 retry, 2s interval
+_LS_ENV_LOCK = threading.Lock()
 _CASCADE_SEND_RE = re.compile(r"cascade_id:([A-Za-z0-9_-]{8,64})\b")
 _LOG_TS_RE = re.compile(r"^[IWEF](\d{2})(\d{2}) (\d{2}:\d{2})")
 
@@ -924,8 +926,9 @@ class QuotaTracker:
 
     def _fetch_buckets_from_ls(self) -> dict[str, dict] | None:
         """Fetch quota groups from the local Antigravity Language Server RPC, or None."""
-        ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
-        csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+        with _LS_ENV_LOCK:
+            ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+            csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
         if not ls_addr or not csrf:
             return None
         ls_addr = re.sub(r"^localhost(?=:|$)", "127.0.0.1", ls_addr, flags=re.IGNORECASE)
@@ -1368,24 +1371,54 @@ class Handler(BaseHTTPRequestHandler):
                 json.dumps({"token": token}).encode("utf-8"),
             )
         elif parsed.path == "/api/status":
+            with _LS_ENV_LOCK:
+                ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
             self._send(
                 200,
                 "application/json; charset=utf-8",
-                json.dumps({"ls_address": os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")}).encode("utf-8"),
+                json.dumps({"ls_address": ls_addr}).encode("utf-8"),
             )
         else:
             self._send(404, "text/plain; charset=utf-8", b"Not Found")
 
     def do_POST(self):
-        if urlparse(self.path).path == "/api/shutdown":
-            client_ip = self.client_address[0] if self.client_address else ""
-            if client_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
-                self._send(
-                    403, "application/json; charset=utf-8", b'{"error":"loopback only"}'
-                )
-                return
+        path = urlparse(self.path).path
+        client_ip = self.client_address[0] if self.client_address else ""
+        if path in ("/api/shutdown", "/api/ls") and client_ip not in (
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+        ):
+            self._send(
+                403, "application/json; charset=utf-8", b'{"error":"loopback only"}'
+            )
+            return
+        if path == "/api/shutdown":
             self._send(200, "application/json; charset=utf-8", b'{"ok":true}')
             threading.Thread(target=self.server.shutdown, daemon=True).start()
+        elif path == "/api/ls":
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                length = 0
+            raw = self.rfile.read(min(length, 16384)) if length > 0 else b"{}"
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except Exception:
+                self._send(400, "application/json; charset=utf-8", b'{"error":"invalid json"}')
+                return
+            ls_addr = str(body.get("ls_address") or "").strip()
+            csrf = str(body.get("csrf_token") or "").strip()
+            if not ls_addr or not csrf:
+                self._send(400, "application/json; charset=utf-8", b'{"error":"missing ls_address or csrf_token"}')
+                return
+            with _LS_ENV_LOCK:
+                os.environ["ANTIGRAVITY_LS_ADDRESS"] = ls_addr
+                os.environ["ANTIGRAVITY_CSRF_TOKEN"] = csrf
+            with QUOTA_TRACKER._lock:
+                QUOTA_TRACKER._error = None
+                QUOTA_TRACKER._version += 1
+            self._send(200, "application/json; charset=utf-8", b'{"ok":true}')
         else:
             self._send(404, "text/plain; charset=utf-8", b"Not Found")
 
@@ -1423,6 +1456,53 @@ def watch_agy_exit(server: ThreadingHTTPServer) -> None:
                 return
 
 
+def _is_port_listening(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.3)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _handoff_or_takeover_sidecar(port: int) -> bool:
+    """When launched as an agy sidecar and port is already in use, hand off LS creds or replace old server.
+
+    Returns True if handoff succeeded and this sidecar process should exit cleanly.
+    """
+    if not _is_port_listening(port):
+        return False
+    ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if ls_addr and csrf:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/ls",
+            data=json.dumps({"ls_address": ls_addr, "csrf_token": csrf}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                if resp.status == 200:
+                    return True
+        except urllib.error.HTTPError as he:
+            if he.code != 404:
+                return True
+        except Exception:
+            return True
+    else:
+        return True
+
+    # Older server without /api/ls: ask it to shut down so we can take over with LS env.
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/shutdown", method="POST")
+        urllib.request.urlopen(req, timeout=2.0).read()
+    except Exception:
+        pass
+    for _ in range(20):
+        if not _is_port_listening(port):
+            break
+        time.sleep(0.05)
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
@@ -1431,11 +1511,19 @@ def main():
     )
     parser.add_argument("--port", type=int, default=47891)
     parser.add_argument(
+        "--sidecar",
+        action="store_true",
+        help="Launched by agy as a sidecar; hand off LS credentials if server is already listening",
+    )
+    parser.add_argument(
         "--no-watch-exit",
         action="store_true",
         help="Do not exit when agy stops running",
     )
     args = parser.parse_args()
+    if args.sidecar and _handoff_or_takeover_sidecar(args.port):
+        print(f"[agy-metrics] handed off LS credentials to 127.0.0.1:{args.port}", flush=True)
+        return
     host = "0.0.0.0" if args.lan else args.host
     start_quota_watcher()
     server = ThreadingHTTPServer((host, args.port), Handler)
