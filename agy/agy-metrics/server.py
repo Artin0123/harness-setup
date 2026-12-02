@@ -1155,27 +1155,27 @@ class QuotaTracker:
             val = qmap.get(model_family(model_name))
             return round(val * 100.0, 4) if val is not None else None
 
-        base_model = ((metrics or {}).get("latest") or {}).get("model") or "Gemini"
+        base_model = ((metrics or {}).get("latest") or {}).get("model") or ""
         turns_out: list[dict] = []
         for _, _, ttime, exp_no, qmap in reversed(still_pending):
             turns_out.append({
                 "turnNo": exp_no, "pending": True, "requestCount": 1,
                 "durSum": None, "tps": None, "cachedIn": None, "totalIn": None,
-                "totalOut": None, "time": ttime, "quotaPct": _pct(qmap, base_model),
+                "totalOut": None, "time": ttime,
+                "quotaPct": _pct(qmap, base_model) if base_model else None,
             })
         for t in db_turns_desc:
             t_obj = dict(t)
             qmap = bound.get(int(t.get("turnNo", 0)))
-            if qmap is not None:
-                t_obj["quotaPct"] = _pct(qmap, t.get("model") or base_model)
+            m_name = t.get("model") or base_model
+            if qmap is not None and m_name:
+                t_obj["quotaPct"] = _pct(qmap, m_name)
             turns_out.append(t_obj)
 
         pending_mtime = int(still_pending[-1][1] * 1000) if still_pending else int(time.time() * 1000)
         out = dict(metrics) if metrics else {
             "id": cid, "latest": None, "totals": None, "turns": [], "mtimeMs": pending_mtime,
         }
-        if still_pending and not out.get("latest"):
-            out["latest"] = {"model": "Gemini"}
         out["turns"] = turns_out
         return out
 

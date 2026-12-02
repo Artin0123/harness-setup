@@ -327,14 +327,15 @@ class TestServerCore(unittest.TestCase):
                  mock.patch.object(qt, "_fetch_buckets", return_value=buckets):
                 self.assertTrue(qt.fetch_for_pending(row_id))
 
-            # Before DB writes: pending row appears with default Gemini model, requestCount=1, & gemini quota
+            # Before DB writes: pending row appears with time & requestCount=1, without guessing Gemini model
             pending_res = qt.resolve_and_attach_turns(cid, None)
-            self.assertEqual(pending_res["latest"]["model"], "Gemini")
+            self.assertIsNone(pending_res["latest"])
             self.assertEqual(pending_res["mtimeMs"], int(self.T0 * 1000))
             self.assertEqual(len(pending_res["turns"]), 1)
             self.assertTrue(pending_res["turns"][0]["pending"])
             self.assertEqual(pending_res["turns"][0]["requestCount"], 1)
-            self.assertAlmostEqual(pending_res["turns"][0]["quotaPct"], 92.0, places=4)
+            self.assertEqual(pending_res["turns"][0]["time"], "12/01 14:00")
+            self.assertIsNone(pending_res["turns"][0]["quotaPct"])
 
             # Once DB writes turn 1 with Claude model, it binds and picks 3p quota
             db_metrics = {
