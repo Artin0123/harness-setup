@@ -353,6 +353,26 @@ class TestServerCore(unittest.TestCase):
             qt_restarted = server.QuotaTracker(Path(td) / "quota.db")
             self.assertTrue(qt_restarted.has_3p_quota())
 
+            # Per-conversation has3pQuota: Free conversation stays False even when tracker is True (Pro)
+            free_cid = "c0000000-0000-0000-0000-000000000099"
+            with mock.patch.object(server, "inspect_conversation", return_value=None):
+                free_row = qt_restarted.record_pending_turn(free_cid, self.T0 + 60, "12/01 14:01")
+            with mock.patch.object(server, "read_oauth_token", return_value=tok), \
+                 mock.patch.object(qt_restarted, "_fetch_buckets", return_value={"gemini": 0.72}):
+                self.assertTrue(qt_restarted.fetch_for_pending(free_row))
+            qt_restarted._has_3p_quota = True  # Simulate currently logged into Pro
+
+            with mock.patch.object(server, "QUOTA_TRACKER", qt_restarted), \
+                 mock.patch.object(server, "inspect_conversation", return_value=None), \
+                 mock.patch.object(server, "get_conversation_last_account", return_value=""):
+                free_payload = server.get_active_payload(free_cid)
+                pro_payload = server.get_active_payload(cid)
+                new_payload = server.get_active_payload("c0000000-0000-0000-0000-000000000098")
+
+            self.assertFalse(free_payload["quota"]["has3pQuota"])
+            self.assertTrue(pro_payload["quota"]["has3pQuota"])
+            self.assertTrue(new_payload["quota"]["has3pQuota"])
+
     def test_pending_turn_uses_previous_conversation_model_family(self):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")

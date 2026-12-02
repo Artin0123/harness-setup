@@ -1104,8 +1104,11 @@ class QuotaTracker:
         bound: dict[int, dict] = {}
         unbound: list[tuple] = []
         max_bound_id = 0
+        cid_has_3p: bool | None = None
         for row_id, rts, ttime, exp_no, turn_no, qjson in rows:
             qmap = json.loads(qjson) if qjson else {}
+            if qmap:
+                cid_has_3p = "3p" in qmap
             if turn_no is not None:
                 if int(turn_no) > 0:
                     bound[int(turn_no)] = qmap
@@ -1177,6 +1180,8 @@ class QuotaTracker:
             "id": cid, "latest": None, "totals": None, "turns": [], "mtimeMs": pending_mtime,
         }
         out["turns"] = turns_out
+        if cid_has_3p is not None:
+            out["_has3pQuota"] = cid_has_3p
         return out
 
     def error(self) -> str | None:
@@ -1247,6 +1252,11 @@ def get_active_payload(requested_cid: str = "", force_refresh: bool = False) -> 
 
     metrics = inspect_conversation(cid) if cid else None
     resolved_metrics = QUOTA_TRACKER.resolve_and_attach_turns(cid, metrics)
+    cid_has_3p = (
+        resolved_metrics.pop("_has3pQuota", None)
+        if isinstance(resolved_metrics, dict)
+        else None
+    )
     has_activity = bool(
         resolved_metrics
         and (resolved_metrics.get("latest") or resolved_metrics.get("turns"))
@@ -1259,7 +1269,7 @@ def get_active_payload(requested_cid: str = "", force_refresh: bool = False) -> 
         "accountEmail": account_email,
         "quota": {
             "error": QUOTA_TRACKER.error(),
-            "has3pQuota": QUOTA_TRACKER.has_3p_quota(),
+            "has3pQuota": QUOTA_TRACKER.has_3p_quota() if cid_has_3p is None else cid_has_3p,
         },
     }
 
