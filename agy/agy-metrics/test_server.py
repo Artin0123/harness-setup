@@ -347,6 +347,10 @@ class TestServerCore(unittest.TestCase):
             self.assertNotIn("pending", bound_res["turns"][0])
             self.assertAlmostEqual(bound_res["turns"][0]["quotaPct"], 60.0, places=4)
 
+            # New QuotaTracker instance restores has_3p_quota() from latest DB row on startup
+            qt_restarted = server.QuotaTracker(Path(td) / "quota.db")
+            self.assertTrue(qt_restarted.has_3p_quota())
+
     def test_pending_turn_uses_previous_conversation_model_family(self):
         with tempfile.TemporaryDirectory() as td:
             qt = server.QuotaTracker(Path(td) / "quota.db")
