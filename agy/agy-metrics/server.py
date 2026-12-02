@@ -30,7 +30,7 @@ USER_AGENT = "antigravity/1.5.20"
 QUOTA_WINDOWS = ("5h", "weekly")
 WATCHER_POLL_INTERVAL_SEC = 0.5
 AUTH_CHECK_INTERVAL_SEC = 3.0
-QUOTA_RETRY_DELAYS_SEC = (5.0,)  # max 1 retry, 5s interval
+QUOTA_RETRY_DELAYS_SEC = (2.0,)  # max 1 retry, 2s interval
 _CASCADE_SEND_RE = re.compile(r"cascade_id:([A-Za-z0-9_-]{8,64})\b")
 _LOG_TS_RE = re.compile(r"^[IWEF](\d{2})(\d{2}) (\d{2}:\d{2})")
 
@@ -711,17 +711,50 @@ def parse_quota_groups(groups: list | None) -> dict[str, dict]:
         for b in g.get("buckets", []):
             window = b.get("window")
             frac = b.get("remainingFraction")
-            if frac is None:
-                frac = b.get("remaining_fraction")
             if frac is None or window not in QUOTA_WINDOWS:
                 continue
             out.setdefault(
                 f"{family}-{window}",
                 {
                     "remainingFraction": float(frac),
-                    "resetTime": b.get("resetTime") or b.get("reset_time") or "",
+                    "resetTime": b.get("resetTime") or "",
                 },
             )
+    return out
+
+
+def parse_available_models_quota(data: dict | None, is_free: bool = False) -> dict[str, dict]:
+    """Map CloudCode fetchAvailableModels response to {"<family>-<window>": {"remainingFraction", "resetTime"}}."""
+    out: dict[str, dict] = {}
+    models = (data or {}).get("models")
+    if not isinstance(models, dict):
+        return out
+    window = "weekly" if is_free else "5h"
+    for model_id, info in models.items():
+        if not isinstance(info, dict):
+            continue
+        low = str(model_id).lower()
+        if "gemini" in low:
+            family = "gemini"
+        elif any(k in low for k in ("claude", "opus", "sonnet", "gpt", "3p")):
+            if is_free:
+                continue
+            family = "3p"
+        else:
+            continue
+        qi = info.get("quotaInfo")
+        if not isinstance(qi, dict):
+            continue
+        frac = qi.get("remainingFraction")
+        if frac is None:
+            continue
+        out.setdefault(
+            f"{family}-{window}",
+            {
+                "remainingFraction": float(frac),
+                "resetTime": qi.get("resetTime") or "",
+            },
+        )
     return out
 
 
@@ -800,6 +833,9 @@ class QuotaTracker:
         self._last_fetch_ts: float = 0.0
         self._last_token: str | None = None
         self._last_email: str | None = None
+        self._account_ctx_key: str | None = None
+        self._account_project: str | None = None
+        self._account_is_free: bool = False
         self._error: str | None = None
         self._version: int = 0
         self._in_flight_ids: set[int] = set()
@@ -810,10 +846,6 @@ class QuotaTracker:
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("DROP TABLE IF EXISTS quota_usage")
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(turn_quotas)").fetchall()}
-            if cols and "quotas_json" not in cols:
-                conn.execute("DROP TABLE turn_quotas")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS turn_quotas (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -870,6 +902,9 @@ class QuotaTracker:
             self._last_token = tok
             if curr_email:
                 self._last_email = curr_email
+            self._account_ctx_key = None
+            self._account_project = None
+            self._account_is_free = False
             self._error = None
             self._version += 1
             return True
@@ -893,6 +928,7 @@ class QuotaTracker:
         csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
         if not ls_addr or not csrf:
             return None
+        ls_addr = re.sub(r"^localhost(?=:|$)", "127.0.0.1", ls_addr, flags=re.IGNORECASE)
         try:
             req = urllib.request.Request(
                 f"http://{ls_addr}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
@@ -909,22 +945,48 @@ class QuotaTracker:
         except Exception:
             return None
 
-    def _fetch_buckets(self, token: str) -> dict[str, dict]:
-        buckets = self._fetch_buckets_from_ls() or {}
-        if len(buckets) == 4:
-            return buckets
+    def _load_account_context(self, token: str) -> tuple[str | None, bool]:
+        """Fetch and cache (cloudaicompanionProject, is_free_tier) via loadCodeAssist."""
+        with self._lock:
+            ctx_key = _norm_email(self._last_email) or token
+            if self._account_ctx_key == ctx_key:
+                return self._account_project, self._account_is_free
 
         try:
-            summary = self._post_v1("/v1internal:retrieveUserQuotaSummary", token, {})
-            for key, val in parse_quota_groups(summary.get("groups")).items():
-                buckets.setdefault(key, val)
+            lca = self._post_v1(
+                "/v1internal:loadCodeAssist",
+                token,
+                {"metadata": {"ideType": "ANTIGRAVITY"}},
+            )
         except urllib.error.HTTPError as he:
-            if he.code == 401 or not buckets:
+            if he.code == 401:
                 raise
+            return None, False
         except Exception:
-            if not buckets:
-                raise
-        return buckets
+            return None, False
+
+        project_id = lca.get("cloudaicompanionProject") or None
+        paid_tier = lca.get("paidTier") if isinstance(lca.get("paidTier"), dict) else {}
+        curr_tier = lca.get("currentTier") if isinstance(lca.get("currentTier"), dict) else {}
+        tier_id = str(paid_tier.get("id") or curr_tier.get("id") or "").lower()
+        paid_name = str(paid_tier.get("name") or "").lower()
+        is_free = (tier_id == "free-tier") or ("starter" in paid_name)
+
+        with self._lock:
+            self._account_ctx_key = ctx_key
+            self._account_project = project_id
+            self._account_is_free = is_free
+        return project_id, is_free
+
+    def _fetch_buckets(self, token: str) -> dict[str, dict]:
+        buckets = self._fetch_buckets_from_ls()
+        if buckets:
+            return buckets
+
+        project_id, is_free = self._load_account_context(token)
+        payload = {"project": project_id} if project_id else {}
+        data = self._post_v1("/v1internal:fetchAvailableModels", token, payload)
+        return parse_available_models_quota(data, is_free=is_free)
 
     def _try_cli_refresh_token(
         self, stale_token: str
@@ -965,6 +1027,12 @@ class QuotaTracker:
                 return None
             self._last_fetch_ts = now
             self._last_token = token
+            if curr_email:
+                self._last_email = curr_email
+            if token_changed or email_changed:
+                self._account_ctx_key = None
+                self._account_project = None
+                self._account_is_free = False
 
         if not token:
             with self._lock:
@@ -1175,7 +1243,7 @@ LOG_TAILER = CliLogTailer()
 
 def start_quota_watcher() -> None:
     """Background watcher. Tails cli-*.log for user message sends and dispatches non-blocking
-    pre-request quota fetches (with up to 1 retry at 5s on failure).
+    pre-request quota fetches (with up to 1 retry at 2s on failure).
     """
     LOG_TAILER.seed_existing()
 
@@ -1299,6 +1367,12 @@ class Handler(BaseHTTPRequestHandler):
                 "application/json; charset=utf-8",
                 json.dumps({"token": token}).encode("utf-8"),
             )
+        elif parsed.path == "/api/status":
+            self._send(
+                200,
+                "application/json; charset=utf-8",
+                json.dumps({"ls_address": os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")}).encode("utf-8"),
+            )
         else:
             self._send(404, "text/plain; charset=utf-8", b"Not Found")
 
@@ -1335,7 +1409,7 @@ def watch_agy_exit(server: ThreadingHTTPServer) -> None:
     started_at = time.time()
     saw_agy = False
     exited_at: float | None = None
-    max_drain = sum(QUOTA_RETRY_DELAYS_SEC) + 5.0
+    max_drain = 5.0
     while True:
         time.sleep(1)
         if is_agy_running():
