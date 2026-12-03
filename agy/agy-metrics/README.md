@@ -15,6 +15,11 @@
   - 內建 `agy-metrics-overlay.user.js`（`@grant none`，零跨域權限彈窗），直接嵌在 Hub 對話框模型選擇器右側，以快取層疊圖示與百分比顯示**快取命中率**（上下文用量由 Hub 原生指示器負責）。
   - 自動依目前頁面的 `location.hostname` 對應同主機 `4789` 埠，電腦與區網手機皆免手動輸入 IP。
   - 點擊展開面板：上方單排左右顯示「模型名稱」與「帳號」（手機窄螢幕自動換兩行），下方為可滾動輪次明細表（`執行時間`、`請求數`、`耗時`、`TPS`、`輸入 (已快取)`、`輸出`、`請求前額度`／`請求前額度 (5h)`，附底端加總列）。
+- **自定義 `.md` 代理內建 Hook 補齊（油猴腳本）**：
+  - 原生 Markdown 自定義代理（如 `excludeDefaultComponents: true` 的 `build.md`、`chat.md`）因前導 YAML 不支援宣告 `preInvocationHooks` / `stopHooks`，在 Hub 中無法使用 `/compact` 與 `/goal`。
+  - 腳本於 `document-start` 攔截 `/connect-websocket` 的 `GetAgentScripts`、`GetSlashCommands` 與 `StartCascade`，僅為帶有 `mixinConfig` 的自定義代理補齊 `message_delivery`、`context_summary`（啟用 `/compact` 與自動壓縮）與 `goal_stop`（啟用 `/goal`），並在 `StartCascade` 移除 `agentPath` 避免後端重讀磁碟覆蓋設定。
+  - 一般對話輪次對送出 payload 零額外 token 開銷（不注入額外系統提示詞或工具）；對話建立後 hook 設定會持久化寫入該對話 `.db`，之後關閉腳本或跨裝置開啟同一對話仍持續有效。
+  - **使用須知**：修改磁碟上的 `.md` 代理檔案後，開新對話前請先重整 Hub 頁面或點開一次代理下拉選單，確保前端載入最新版本。
 - **即時額度與帳號追蹤**：
   - 即時監看 `conversations/*.db`（含 `-wal`）新增使用者輸入步驟（`step_type = 14`），在送出請求當下直接讀取本機 OAuth Token 呼叫 CloudCode `v1internal:fetchAvailableModels` 取得即時 `gemini` 與 `3p` 家族剩餘額度快照與帳號 Email（遇到 `401` 自動透過 `agy models` 刷新 Token 並重試），並寫入 `~\.gemini\antigravity-cli\plugin_data\agy-metrics\agy_metrics_quota.db`（不使用本地 Language Server `GetUserStatus` RPC，因該端點回傳的是 LS 內部快取，連續發送請求時額度無法即時反映最新扣減）。
 
