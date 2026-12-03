@@ -376,7 +376,7 @@ def snapshot_signature() -> tuple:
             sum_ns = sum_db.stat().st_mtime_ns
         except OSError:
             pass
-    return (count, newest, sum_ns, newest_cid)
+    return (count, newest, sum_ns, newest_cid, STEP_WATCHER.wal_sig())
 
 
 # ---------------------------------------------------------------------------
@@ -728,6 +728,10 @@ class ConversationStepWatcher:
         self.conv_dir = conv_dir
         self._sigs: dict[str, tuple[int, int, int, int]] = {}
         self._max_idx: dict[str, int] = {}
+        self._wal_sig: int = 0
+
+    def wal_sig(self) -> int:
+        return self._wal_sig
 
     def _dir(self) -> Path:
         return self.conv_dir or (BASE_DIR / "conversations")
@@ -754,6 +758,7 @@ class ConversationStepWatcher:
             return []
 
         found: list[tuple[str, Path, tuple[int, int, int, int]]] = []
+        wal_total = 0
         for cid, p in db_paths.items():
             db_m, db_s = stats.get(p.name, (0, 0))
             wal_name = p.name + "-wal"
@@ -764,7 +769,9 @@ class ConversationStepWatcher:
                         wal_s = wf.seek(0, os.SEEK_END)
                 except OSError:
                     pass
+            wal_total += wal_s
             found.append((cid, p, (db_m, db_s, wal_m, wal_s)))
+        self._wal_sig = wal_total
         return found
 
     @staticmethod
@@ -968,7 +975,7 @@ class QuotaTracker:
 
     def _fetch_snapshot(
         self, force: bool = False, min_interval: float = 0.0, bypass_cooldown: bool = False
-    ) -> dict[str, dict] | None:
+    ) -> dict[str, float] | None:
         now = time.time()
         token, _, email = read_oauth_token()
         with self._lock:
@@ -996,7 +1003,7 @@ class QuotaTracker:
                 self._error = "找不到 OAuth Token（請先啟動 agy 登入）"
             return None
 
-        buckets: dict[str, dict] = {}
+        buckets: dict[str, float] = {}
         err_msg: str | None = None
         try:
             buckets = self._fetch_buckets(token)
@@ -1327,8 +1334,8 @@ class Handler(BaseHTTPRequestHandler):
                 json.dumps(data, ensure_ascii=False).encode("utf-8"),
             )
         elif parsed.path == "/api/ping":
-            sig = snapshot_signature()[:3]
-            token = f"{sig[0]}:{sig[1]}:{sig[2]}:{QUOTA_TRACKER.version()}"
+            sig = snapshot_signature()
+            token = f"{sig[0]}:{sig[1]}:{sig[2]}:{sig[4]}:{QUOTA_TRACKER.version()}"
             self._send(
                 200,
                 "application/json; charset=utf-8",
