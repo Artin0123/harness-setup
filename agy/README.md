@@ -7,7 +7,7 @@
 ## 插件與腳本功能說明
 
 ### 1. `agy/agy-metrics/`（`agy --hub` 一鍵啟動器、固定跳轉入口、本地遙測後端與油猴內嵌插件）
-- **主要用途**：專為 `agy --hub` 設計的零依賴單檔啟動器與本地遙測後端，搭配 Tampermonkey 油猴腳本（詳見 [`agy-metrics/README.md`](./agy-metrics/README.md)），直接解析本地 `conversations/*.db` 的 Protobuf 遙測資料並透過 `daemon/hub_<port>.json` 呼叫本地 Language Server `GetUserStatus` RPC 追蹤模型額度與登入帳號，無需安裝任何第三方套件（舊版 Remote Control 方案已封存至 [`archive/agy/agy-metrics-remote/`](../archive/agy/agy-metrics-remote/)）。
+- **主要用途**：專為 `agy --hub` 設計的零依賴單檔啟動器與本地遙測後端，搭配 Tampermonkey 油猴腳本（詳見 [`agy-metrics/README.md`](./agy-metrics/README.md)），直接解析本地 `conversations/*.db` 的 Protobuf 遙測資料並透過 CloudCode `v1internal:fetchAvailableModels` 即時追蹤模型額度與登入帳號，無需安裝任何第三方套件（舊版 Remote Control 方案已封存至 [`archive/agy/agy-metrics-remote/`](../archive/agy/agy-metrics-remote/)）。
 - **核心設計**：
   - **單檔啟動與固定網址跳轉**：執行 `server.py` 自動以 `AGY_ENABLE_HUB=1` 啟動 `agy --hub` 並於 `http://127.0.0.1:4789` 提供固定跳轉入口（依請求的 `Host` 自動 `302` 帶往最新 `#t=<token>`）；若已設定原生 `$env:ANTIGRAVITY_CDE = "true"` 則同步綁定 `0.0.0.0:4789` 開放區網連線；零自訂旗標，所有參數 100% 原樣透傳給 `agy --hub`，按 `Ctrl-C` 同時優雅關閉。
   - **內嵌快取命中率監控與輪次彙總**：透過 `agy-metrics-overlay.user.js`（`@grant none`）嵌在 Hub 對話框模型選擇器右側，以快取圖示與百分比顯示快取命中率，自動依 `location.hostname` 連線同主機 `4789` 埠；點擊展開模型名稱、帳號（儲存於本地 SQLite）與輪次明細表（含耗時、純串流 `TPS` 與請求前額度）。

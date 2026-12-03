@@ -26,6 +26,9 @@ from urllib.parse import parse_qs, urlparse
 BASE_DIR = Path.home() / ".gemini" / "antigravity-cli"
 PLUGIN_DATA_DIR = BASE_DIR / "plugin_data" / "agy-metrics"
 QUOTA_DB_PATH = PLUGIN_DATA_DIR / "agy_metrics_quota.db"
+CLOUDCODE_BASE = "https://daily-cloudcode-pa.googleapis.com"
+CLOUDCODE_PROJECT = "aicode-consumers"
+USER_AGENT = "antigravity/1.5.23"
 DEFAULT_PORT = 4789
 
 # Quota snapshot constants
@@ -358,7 +361,7 @@ def snapshot_signature() -> tuple[int, int, int]:
 
 
 # ---------------------------------------------------------------------------
-# Local Language Server Discovery & Quota/Account RPC (GetUserStatus)
+# Direct OAuth Token Reader & CloudCode Quota Tracker
 # ---------------------------------------------------------------------------
 
 
@@ -366,43 +369,123 @@ def _norm_email(val: str | None) -> str:
     return val.strip().lower() if isinstance(val, str) else ""
 
 
-def _safe_mtime_ns(path: Path) -> int:
+def _parse_iso_ts(val: str | None) -> float:
+    if not val:
+        return 0.0
     try:
-        return path.stat().st_mtime_ns
-    except OSError:
-        return 0
+        s = val.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        if "." in s:
+            head, tail = s.split(".", 1)
+            tz_pos = max(tail.find("+"), tail.find("-"))
+            if tz_pos != -1:
+                frac, tz = tail[:tz_pos][:6], tail[tz_pos:]
+                s = f"{head}.{frac}{tz}"
+            else:
+                s = f"{head}.{tail[:6]}"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return 0.0
 
 
-def read_hub_discovery(
-    hub_port: int | None = None,
-    daemon_dir: Path | None = None,
-) -> tuple[int, str] | None:
-    """Read (http_port, csrf_token) from ~/.gemini/antigravity-cli/daemon/hub_<port>.json."""
-    directory = daemon_dir or (BASE_DIR / "daemon")
-    candidates: list[Path] = []
-    if hub_port:
-        p = directory / f"hub_{hub_port}.json"
-        if p.is_file():
-            candidates.append(p)
-    if not candidates and directory.is_dir():
+def _read_windows_credential(target: str) -> str | None:
+    if os.name != "nt":
+        return None
+    try:
+
+        class CREDENTIAL(ctypes.Structure):
+            _fields_ = [
+                ("Flags", wt.DWORD),
+                ("Type", wt.DWORD),
+                ("TargetName", wt.LPWSTR),
+                ("Comment", wt.LPWSTR),
+                ("LastWritten", wt.FILETIME),
+                ("CredentialBlobSize", wt.DWORD),
+                ("CredentialBlob", ctypes.POINTER(ctypes.c_byte)),
+                ("Persist", wt.DWORD),
+                ("AttributeCount", wt.DWORD),
+                ("Attributes", ctypes.c_void_p),
+                ("TargetAlias", wt.LPWSTR),
+                ("UserName", wt.LPWSTR),
+            ]
+
+        advapi32 = ctypes.windll.advapi32
+        advapi32.CredReadW.argtypes = [
+            wt.LPWSTR,
+            wt.DWORD,
+            wt.DWORD,
+            ctypes.POINTER(ctypes.POINTER(CREDENTIAL)),
+        ]
+        advapi32.CredReadW.restype = wt.BOOL
+        advapi32.CredFree.argtypes = [ctypes.c_void_p]
+
+        pcred = ctypes.POINTER(CREDENTIAL)()
+        if not advapi32.CredReadW(target, 1, 0, ctypes.byref(pcred)):
+            return None
         try:
-            candidates = sorted(
-                directory.glob("hub_*.json"),
-                key=_safe_mtime_ns,
-                reverse=True,
+            raw = ctypes.string_at(
+                pcred.contents.CredentialBlob, pcred.contents.CredentialBlobSize
             )
-        except OSError:
-            candidates = []
-    for path in candidates:
+            return raw.decode("utf-8", errors="ignore")
+        finally:
+            advapi32.CredFree(pcred)
+    except Exception:
+        return None
+
+
+def read_oauth_token(
+    base_dir: Path | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Return (access_token, expiry_iso, email) following agy ChainedAuth precedence."""
+    root = base_dir or BASE_DIR
+    file_cand: tuple[float, str, str | None, str | None] | None = None
+    cred_cand: tuple[float, str, str | None, str | None] | None = None
+
+    token_file = root / "antigravity-oauth-token"
+    if token_file.is_file():
         try:
-            parsed = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
-            port = int(parsed.get("httpPort") or 0)
-            csrf = str(parsed.get("csrfToken") or "").strip()
-            if port > 0 and csrf:
-                return port, csrf
+            parsed = json.loads(token_file.read_text(encoding="utf-8", errors="ignore"))
+            tok = (parsed.get("token") or {}).get("access_token")
+            if tok:
+                exp_s = (parsed.get("token") or {}).get("expiry")
+                file_cand = (
+                    _parse_iso_ts(exp_s),
+                    tok,
+                    exp_s,
+                    parsed.get("id_token_email"),
+                )
         except Exception:
-            continue
-    return None
+            pass
+
+    if base_dir is None:
+        raw_cred = _read_windows_credential("gemini:antigravity")
+        if raw_cred:
+            try:
+                parsed = json.loads(raw_cred)
+                tok = (parsed.get("token") or {}).get("access_token")
+                if tok:
+                    exp_s = (parsed.get("token") or {}).get("expiry")
+                    cred_cand = (
+                        _parse_iso_ts(exp_s),
+                        tok,
+                        exp_s,
+                        parsed.get("id_token_email"),
+                    )
+            except Exception:
+                pass
+
+    if cred_cand and not file_cand:
+        return (cred_cand[1], cred_cand[2], cred_cand[3])
+    if file_cand and not cred_cand:
+        return (file_cand[1], file_cand[2], file_cand[3])
+    if not cred_cand and not file_cand:
+        return (None, None, None)
+
+    if _norm_email(cred_cand[3]) == _norm_email(file_cand[3]):
+        best = file_cand if file_cand[0] > cred_cand[0] else cred_cand
+        return (best[1], best[2], best[3])
+    return (cred_cand[1], cred_cand[2], cred_cand[3])
 
 
 def find_agy_executable() -> str | None:
@@ -422,42 +505,52 @@ def find_agy_executable() -> str | None:
     return shutil.which("agy")
 
 
+def trigger_agy_token_refresh(timeout: float = 12.0) -> bool:
+    """Invoke `agy models` hidden to refresh the OAuth access_token via refresh_token."""
+    exe = find_agy_executable()
+    if not exe:
+        return False
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "timeout": timeout,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        res = subprocess.run([exe, "models"], **kwargs)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 def model_family(model_name: str) -> str:
-    """Quota is shared per family: 'gemini' or '3p' (Claude / GPT)."""
+    """Quota is shared per family: 'gemini' (Google first-party) or '3p' (third-party)."""
     low = (model_name or "").lower()
-    return (
-        "3p"
-        if any(k in low for k in ("claude", "opus", "sonnet", "gpt", "3p"))
-        else "gemini"
-    )
+    return "gemini" if ("gemini" in low or "orchestrator" in low) else "3p"
 
 
-def parse_user_status_quota(data: dict | None) -> tuple[dict[str, float], str]:
-    """Parse local LS GetUserStatus response into ({"gemini": float, "3p": float}, email)."""
-    us = (data or {}).get("userStatus")
-    if not isinstance(us, dict):
-        return {}, ""
-    email = _norm_email(us.get("email"))
-    configs = (us.get("cascadeModelConfigData") or {}).get("clientModelConfigs")
-    if not isinstance(configs, list):
-        return {}, email
-    buckets: dict[str, float] = {}
-    for cfg in configs:
-        if not isinstance(cfg, dict) or cfg.get("disabled"):
+def parse_available_models_quota(data: dict | None) -> dict[str, float]:
+    """Map CloudCode fetchAvailableModels response to {"gemini": float, "3p": float}."""
+    out: dict[str, float] = {}
+    models = (data or {}).get("models")
+    if not isinstance(models, dict):
+        return out
+    for model_id, info in models.items():
+        if not isinstance(info, dict):
             continue
-        qi = cfg.get("quotaInfo")
+        low = str(model_id).lower()
+        if low.startswith("tab_") or low.endswith("-disabled"):
+            continue
+        qi = info.get("quotaInfo")
         if not isinstance(qi, dict):
             continue
         frac = qi.get("remainingFraction")
         if frac is None:
             continue
-        label = str(cfg.get("label") or "").lower()
-        model_id = str((cfg.get("modelOrAlias") or {}).get("model") or "").lower()
-        if label.startswith("tab_") or model_id.startswith("tab_"):
-            continue
-        family = "gemini" if ("gemini" in label or "gemini" in model_id) else "3p"
-        buckets.setdefault(family, float(frac))
-    return buckets, email
+        out.setdefault(model_family(low), float(frac))
+    return out
 
 
 class ConversationStepWatcher:
@@ -582,12 +675,15 @@ class ConversationStepWatcher:
 
 
 class QuotaTracker:
-    """Event-driven pre-request quota & account tracker backed by local LS GetUserStatus RPC and SQLite."""
+    """Event-driven pre-request quota & account tracker backed by CloudCode fetchAvailableModels and SQLite."""
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
         self._lock = threading.Lock()
+        self._cli_refresh_lock = threading.Lock()
         self._last_fetch_ts: float = 0.0
+        self._last_cli_refresh_ts: float = 0.0
+        self._last_token: str | None = None
         self._last_email: str = ""
         self._has_3p_quota: bool = False
         self._error: str | None = None
@@ -633,56 +729,139 @@ class QuotaTracker:
         with self._lock:
             return bool(self._in_flight_ids)
 
-    def _call_get_user_status(self, port: int, csrf_token: str) -> dict:
+    def sync_auth_state(self) -> bool:
+        """Clear stale auth errors as soon as a new OAuth token appears (no-op when error-free)."""
+        with self._lock:
+            if not self._error:
+                return False
+            prev_tok = self._last_token
+            prev_email = _norm_email(self._last_email)
+        tok, _, email = read_oauth_token()
+        curr_email = _norm_email(email)
+        changed = bool(
+            (tok and tok != prev_tok)
+            or (curr_email and prev_email and curr_email != prev_email)
+        )
+        if not changed:
+            return False
+        with self._lock:
+            self._last_token = tok
+            if curr_email:
+                self._last_email = curr_email
+            self._error = None
+            self._version += 1
+        return True
+
+    def _post_v1(self, path: str, token: str, payload: dict) -> dict:
         req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus",
-            data=b"{}",
+            f"{CLOUDCODE_BASE}{path}",
+            data=json.dumps(payload).encode("utf-8"),
             headers={
+                "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
-                "Connect-Protocol-Version": "1",
-                "X-Codeium-Csrf-Token": csrf_token,
+                "User-Agent": USER_AGENT,
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    def _fetch_buckets(self, token: str) -> dict[str, float]:
+        data = self._post_v1(
+            "/v1internal:fetchAvailableModels",
+            token,
+            {"project": CLOUDCODE_PROJECT},
+        )
+        return parse_available_models_quota(data)
+
+    def _try_cli_refresh_token(
+        self, stale_token: str
+    ) -> tuple[str | None, str | None, str | None]:
+        """Auto-refresh expired OAuth token via `agy models` (rate-limited to once per 60s)."""
+        with self._cli_refresh_lock:
+            tok, exp, email = read_oauth_token()
+            if tok and tok != stale_token:
+                return (tok, exp, email)
+            now = time.time()
+            if now - self._last_cli_refresh_ts < 60.0:
+                return (None, None, None)
+            self._last_cli_refresh_ts = now
+            if not trigger_agy_token_refresh():
+                return (None, None, None)
+            tok, exp, email = read_oauth_token()
+            if tok and tok != stale_token:
+                return (tok, exp, email)
+            return (None, None, None)
 
     def _fetch_snapshot(
         self, force: bool = False, min_interval: float = 0.0, bypass_cooldown: bool = False
     ) -> tuple[dict[str, float] | None, str]:
         now = time.time()
+        token, _, email = read_oauth_token()
+        curr_email = _norm_email(email)
         with self._lock:
+            token_changed = bool(token and token != self._last_token)
+            prev_email = _norm_email(self._last_email)
+            email_changed = bool(curr_email and prev_email and curr_email != prev_email)
             cooldown = 0.0 if bypass_cooldown else (2.0 if force else min_interval)
-            if cooldown > 0.0 and (now - self._last_fetch_ts < cooldown):
+            if (
+                not token_changed
+                and not email_changed
+                and cooldown > 0.0
+                and (now - self._last_fetch_ts < cooldown)
+            ):
                 return None, self._last_email
             self._last_fetch_ts = now
+            self._last_token = token
+            if curr_email:
+                self._last_email = curr_email
+            if token_changed or email_changed:
+                self._has_3p_quota = False
 
-        hub_port, _ = HUB_STATE.get()
-        disc = read_hub_discovery(hub_port=hub_port)
-        if not disc:
+        if not token:
             with self._lock:
-                self._error = "找不到本地 Hub 探索檔（請確認 agy --hub 已啟動）"
-            return None, ""
+                self._error = "找不到 OAuth Token（請先啟動 agy 登入）"
+            return None, curr_email
 
-        port, csrf = disc
+        buckets: dict[str, float] = {}
+        err_msg: str | None = None
         try:
-            data = self._call_get_user_status(port, csrf)
-            buckets, email = parse_user_status_quota(data)
+            buckets = self._fetch_buckets(token)
         except urllib.error.HTTPError as e:
-            with self._lock:
-                self._error = f"本地 RPC HTTP {e.code}"
-            return None, ""
+            if e.code == 401:
+                new_tok, _, new_email = self._try_cli_refresh_token(token)
+                if new_tok:
+                    token = new_tok
+                    if new_email:
+                        curr_email = _norm_email(new_email)
+                    with self._lock:
+                        self._last_token = token
+                        if curr_email:
+                            self._last_email = curr_email
+                    try:
+                        buckets = self._fetch_buckets(token)
+                    except urllib.error.HTTPError as e2:
+                        err_msg = f"Quota API HTTP {e2.code}"
+                    except Exception as e2:
+                        err_msg = f"Quota API 錯誤: {e2}"
+                else:
+                    err_msg = "Token 已過期（自動刷新失敗，請重新登入 agy）"
+            else:
+                err_msg = f"Quota API HTTP {e.code}"
         except Exception as e:
+            err_msg = f"Quota API 錯誤: {e}"
+
+        if err_msg:
             with self._lock:
-                self._error = f"本地 RPC 錯誤: {e}"
-            return None, ""
+                self._error = err_msg
+            return None, curr_email
 
         with self._lock:
             self._error = None
             self._has_3p_quota = "3p" in buckets
-            if email:
-                self._last_email = email
-        return buckets, email
+            if curr_email:
+                self._last_email = curr_email
+        return buckets, curr_email
 
     def refresh(self, force: bool = False, min_interval: float = 2.0) -> bool:
         buckets, _ = self._fetch_snapshot(force=force, min_interval=min_interval)
@@ -889,9 +1068,12 @@ def parse_host_header(host_header: str | None) -> str:
     return raw
 
 
-def build_hub_redirect_url(host_header: str | None, hub_port: int, hub_token: str) -> str:
+def build_hub_redirect_url(
+    host_header: str | None, hub_port: int, hub_token: str, query: str = ""
+) -> str:
     host = parse_host_header(host_header)
-    return f"http://{host}:{hub_port}/#t={hub_token}"
+    qs = f"?{query}" if query else ""
+    return f"http://{host}:{hub_port}/{qs}#t={hub_token}"
 
 
 def detect_lan_ipv4() -> str:
@@ -948,12 +1130,17 @@ def start_quota_watcher() -> None:
             QUOTA_TRACKER.mark_done(row_id)
 
     def _loop():
+        last_auth_check = 0.0
         while True:
             time.sleep(WATCHER_POLL_INTERVAL_SEC)
             try:
                 for cid, ts, tstr in STEP_WATCHER.poll_events():
                     row_id = QUOTA_TRACKER.record_pending_turn(cid, ts, tstr)
                     threading.Thread(target=_fetch_worker, args=(row_id,), daemon=True).start()
+                now_mono = time.monotonic()
+                if now_mono - last_auth_check >= 1.0:
+                    last_auth_check = now_mono
+                    QUOTA_TRACKER.sync_auth_state()
             except Exception:
                 pass
 
@@ -1023,10 +1210,12 @@ class Handler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(body)
 
-    def _send_hub_redirect(self):
+    def _send_hub_redirect(self, query: str = ""):
         hub_port, hub_token = HUB_STATE.get()
         if hub_port and hub_token:
-            target = build_hub_redirect_url(self.headers.get("Host"), hub_port, hub_token)
+            target = build_hub_redirect_url(
+                self.headers.get("Host"), hub_port, hub_token, query=query
+            )
             self.send_response(302)
             self.send_header("Location", target)
             self.send_header("Cache-Control", "no-store")
@@ -1048,7 +1237,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
         if parsed.path == "/":
-            self._send_hub_redirect()
+            self._send_hub_redirect(parsed.query)
         elif parsed.path == "/api/active":
             cid = (
                 qs.get("id", [""])[0]

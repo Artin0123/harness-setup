@@ -1,6 +1,6 @@
 {
   "name": "agy-metrics",
-  "version": "3.0.2",
+  "version": "3.0.3",
   "displayName": "agy-metrics",
   "description": "Zero-dependency local Hub launcher, fixed-URL redirector, and telemetry/quota monitor for agy --hub."
 }

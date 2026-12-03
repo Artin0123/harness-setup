@@ -3,6 +3,7 @@
 
 import http.client
 import json
+import os
 import sqlite3
 import tempfile
 import threading
@@ -202,11 +203,11 @@ class TestHubLauncherHelpers(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Local Hub Discovery & QuotaTracker RPC Tests
+# CloudCode Quota & OAuth Tracker Tests
 # ---------------------------------------------------------------------------
 
 
-class TestQuotaTrackerAndDiscovery(unittest.TestCase):
+class TestQuotaTrackerAndCloudCode(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -215,63 +216,24 @@ class TestQuotaTrackerAndDiscovery(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_read_hub_discovery_exact_and_fallback(self):
-        daemon_dir = self.root / "daemon"
-        daemon_dir.mkdir()
-        (daemon_dir / "hub_4400.json").write_text(
-            json.dumps({"httpPort": 4400, "csrfToken": "csrf-4400"}),
-            encoding="utf-8",
-        )
-        (daemon_dir / "hub_5500.json").write_text(
-            json.dumps({"httpPort": 5500, "csrfToken": "csrf-5500"}),
-            encoding="utf-8",
-        )
-        self.assertEqual(
-            server.read_hub_discovery(hub_port=4400, daemon_dir=daemon_dir),
-            (4400, "csrf-4400"),
-        )
-        self.assertEqual(
-            server.read_hub_discovery(hub_port=5500, daemon_dir=daemon_dir),
-            (5500, "csrf-5500"),
-        )
-        # Missing specific port falls back to available discovery file
-        self.assertIsNotNone(server.read_hub_discovery(hub_port=9999, daemon_dir=daemon_dir))
+    def test_model_family_first_party_vs_3p(self):
+        self.assertEqual(server.model_family("gemini-3.8-flash"), "gemini")
+        self.assertEqual(server.model_family("Gemini 4 Hydrogen (Medium)"), "gemini")
+        self.assertEqual(server.model_family("Orchestrator (Neon)"), "gemini")
+        self.assertEqual(server.model_family("claude-opus-4-6"), "3p")
+        self.assertEqual(server.model_family("gpt-5"), "3p")
+        self.assertEqual(server.model_family("future-vendor-model"), "3p")
 
-    def test_read_hub_discovery_handles_corrupt_and_empty(self):
-        empty_dir = self.root / "empty_daemon"
-        empty_dir.mkdir()
-        self.assertIsNone(server.read_hub_discovery(daemon_dir=empty_dir))
-
-        (empty_dir / "hub_4400.json").write_text("{not valid json", encoding="utf-8")
-        self.assertIsNone(server.read_hub_discovery(hub_port=4400, daemon_dir=empty_dir))
-
-    def test_parse_user_status_quota(self):
+    def test_parse_available_models_quota(self):
         payload = {
-            "userStatus": {
-                "email": "Alice@Example.com",
-                "cascadeModelConfigData": {
-                    "clientModelConfigs": [
-                        {
-                            "label": "Gemini 4 Neon (High)",
-                            "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M532"},
-                            "quotaInfo": {"remainingFraction": 0.9915},
-                        },
-                        {
-                            "label": "Claude Opus 4.6",
-                            "modelOrAlias": {"model": "MODEL_PLACEHOLDER_C1"},
-                            "quotaInfo": {"remainingFraction": 0.80},
-                        },
-                        {
-                            "label": "Disabled Model",
-                            "disabled": True,
-                            "quotaInfo": {"remainingFraction": 0.1},
-                        },
-                    ]
-                },
+            "models": {
+                "gemini-4-neon": {"quotaInfo": {"remainingFraction": 0.9915}},
+                "orchestrator-neon": {"quotaInfo": {"remainingFraction": 0.9915}},
+                "tab_autocomplete": {"quotaInfo": {"remainingFraction": 0.1}},
+                "claude-opus-5-5": {"quotaInfo": {"remainingFraction": 0.80}},
             }
         }
-        buckets, email = server.parse_user_status_quota(payload)
-        self.assertEqual(email, "alice@example.com")
+        buckets = server.parse_available_models_quota(payload)
         self.assertAlmostEqual(buckets["gemini"], 0.9915)
         self.assertAlmostEqual(buckets["3p"], 0.80)
 
@@ -298,30 +260,23 @@ class TestQuotaTrackerAndDiscovery(unittest.TestCase):
         self.assertIn("account_email", cols)
         self.assertIsNotNone(tracker)
 
-    def test_record_fetch_and_resolve_via_local_rpc(self):
+    def test_record_fetch_and_resolve_via_cloudcode(self):
         cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
         tracker = server.QuotaTracker(self.db_path)
-        fake_rpc_resp = {
-            "userStatus": {
-                "email": "Alice@Example.com",
-                "cascadeModelConfigData": {
-                    "clientModelConfigs": [
-                        {
-                            "label": "Gemini 4 Neon (High)",
-                            "quotaInfo": {"remainingFraction": 0.85},
-                        },
-                        {
-                            "label": "Claude Sonnet 4.6",
-                            "quotaInfo": {"remainingFraction": 0.90},
-                        },
-                    ]
-                },
+        fake_models_resp = {
+            "models": {
+                "gemini-4-neon": {"quotaInfo": {"remainingFraction": 0.85}},
+                "claude-sonnet-4-6": {"quotaInfo": {"remainingFraction": 0.90}},
             }
         }
         with (
             mock.patch.object(server, "inspect_conversation", return_value=None),
-            mock.patch.object(server, "read_hub_discovery", return_value=(4400, "csrf-xyz")),
-            mock.patch.object(tracker, "_call_get_user_status", return_value=fake_rpc_resp),
+            mock.patch.object(
+                server,
+                "read_oauth_token",
+                return_value=("tok-123", "2099-01-01T00:00:00Z", "Alice@Example.com"),
+            ),
+            mock.patch.object(tracker, "_post_v1", return_value=fake_models_resp),
         ):
             row_id = tracker.record_pending_turn(cid, 1700000000.0, "12/03 18:00")
             self.assertTrue(tracker.fetch_for_pending(row_id))
@@ -351,17 +306,73 @@ class TestQuotaTrackerAndDiscovery(unittest.TestCase):
         self.assertTrue(out.get("_has3pQuota"))
         self.assertAlmostEqual(out["turns"][0]["quotaPct"], 85.0)
 
-    def test_fetch_handles_missing_discovery_gracefully(self):
+    def test_fetch_handles_missing_token_gracefully(self):
         cid = "11111111-2222-3333-4444-555555555555"
         tracker = server.QuotaTracker(self.db_path)
         with (
             mock.patch.object(server, "inspect_conversation", return_value=None),
-            mock.patch.object(server, "read_hub_discovery", return_value=None),
+            mock.patch.object(server, "read_oauth_token", return_value=(None, None, None)),
         ):
             row_id = tracker.record_pending_turn(cid, 1700000000.0, "12/03 18:01")
             ok = tracker.fetch_for_pending(row_id)
             self.assertFalse(ok)
             self.assertIsNotNone(tracker.error())
+
+    def test_fetch_retries_on_401_after_cli_refresh(self):
+        cid = "33333333-4444-5555-6666-777777777777"
+        tracker = server.QuotaTracker(self.db_path)
+        calls = {"n": 0}
+        created_errs = []
+
+        def fake_post(_path, token, _payload):
+            calls["n"] += 1
+            if token == "expired-tok":
+                err = urllib.error.HTTPError("https://example", 401, "Unauthorized", {}, None)
+                created_errs.append(err)
+                raise err
+            return {"models": {"gemini-4-neon": {"quotaInfo": {"remainingFraction": 0.75}}}}
+
+        try:
+            with (
+                mock.patch.object(server, "inspect_conversation", return_value=None),
+                mock.patch.object(
+                    server,
+                    "read_oauth_token",
+                    side_effect=[
+                        ("expired-tok", "2020-01-01T00:00:00Z", "alice@example.com"),
+                        ("expired-tok", "2020-01-01T00:00:00Z", "alice@example.com"),
+                        ("fresh-tok", "2099-01-01T00:00:00Z", "alice@example.com"),
+                    ],
+                ),
+                mock.patch.object(server, "trigger_agy_token_refresh", return_value=True),
+                mock.patch.object(tracker, "_post_v1", side_effect=fake_post),
+            ):
+                row_id = tracker.record_pending_turn(cid, 1700000000.0, "12/03 18:02")
+                self.assertTrue(tracker.fetch_for_pending(row_id))
+                self.assertEqual(calls["n"], 2)
+        finally:
+            for err in created_errs:
+                err.close()
+
+    def test_sync_auth_state_clears_error_on_new_token(self):
+        tracker = server.QuotaTracker(self.db_path)
+        # Error-free fast path should not even read OAuth token
+        with mock.patch.object(server, "read_oauth_token") as m_read:
+            self.assertFalse(tracker.sync_auth_state())
+            m_read.assert_not_called()
+
+        # Simulate stale token error, then re-login with a new token
+        tracker._error = "Token 已過期"
+        tracker._last_token = "old-tok"
+        v_before = tracker.version()
+        with mock.patch.object(
+            server,
+            "read_oauth_token",
+            return_value=("new-tok", "2099-01-01T00:00:00Z", "alice@example.com"),
+        ):
+            self.assertTrue(tracker.sync_auth_state())
+        self.assertIsNone(tracker.error())
+        self.assertGreater(tracker.version(), v_before)
 
 
 # ---------------------------------------------------------------------------
@@ -390,6 +401,9 @@ class TestStepWatcher(unittest.TestCase):
             con.execute("INSERT INTO steps (idx, step_type) VALUES (2, 14)")
             con.commit()
             con.close()
+            # Ensure NTFS mtime advances even when both commits land in the same 15ms clock tick
+            st = db_path.stat()
+            os.utime(db_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
 
             events = watcher.poll_events()
             self.assertEqual(len(events), 1)
@@ -438,6 +452,15 @@ class TestHttpEndpoints(unittest.TestCase):
         status3, headers3, _ = self._req("GET", "/", {"Host": "localhost:4789"})
         self.assertEqual(status3, 302)
         self.assertEqual(headers3.get("Location"), "http://localhost:4400/#t=deadbeef12345678")
+
+        status4, headers4, _ = self._req(
+            "GET", "/?customSubagent=build", {"Host": "192.168.1.99:4789"}
+        )
+        self.assertEqual(status4, 302)
+        self.assertEqual(
+            headers4.get("Location"),
+            "http://192.168.1.99:4400/?customSubagent=build#t=deadbeef12345678",
+        )
 
     def test_ping_and_active_endpoints(self):
         status, _, body = self._req("GET", "/api/ping")

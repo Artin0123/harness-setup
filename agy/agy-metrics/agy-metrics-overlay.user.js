@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         agy-metrics Hub 內嵌遙測監控
 // @namespace    https://github.com/Artin0123/harness-setup
-// @version      3.0.2
+// @version      3.0.3
 // @description  在 Antigravity Hub 對話框模型選擇器右側內嵌快取命中率指示器，點擊展開模型、帳號、輪次統計與請求前額度，自動對應同主機 4789 後端（支援區網與手機）。
 // @updateURL    https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @downloadURL  https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
@@ -446,16 +446,21 @@
     if (cid !== currentConvId) {
       currentConvId = cid;
       if (!cid) {
+        if (isOpen) setOpen(false);
+        if (triggerBtn.isConnected) triggerBtn.remove();
         if (!isOffline) {
           lastData = emptyActiveData('', lastData?.quota);
           lastRenderKey = '';
+        }
+      } else {
+        if (!isOffline) {
+          lastData = emptyActiveData(cid, lastData?.quota);
+          lastRenderKey = '';
+          render();
+          fetchActive();
+        } else {
           render();
         }
-      } else if (!isOffline) {
-        lastData = emptyActiveData(cid, lastData?.quota);
-        lastRenderKey = '';
-        render();
-        fetchActive();
       }
     }
   };
@@ -473,8 +478,12 @@
     window.navigation.addEventListener('navigatesuccess', checkRoute);
   }
 
-  // Mount inline next to model selector
+  // Mount inline next to model selector (only inside a conversation)
   const mountInlineButton = () => {
+    if (!currentConvId) {
+      if (triggerBtn.isConnected) triggerBtn.remove();
+      return false;
+    }
     const modelBtn = document.querySelector(MODEL_BTN_SEL);
     if (!modelBtn) return false;
     const anchor = modelBtn.closest('.no-focus-agent-input') || modelBtn.parentElement;
@@ -506,7 +515,7 @@
   };
   const mo = new MutationObserver(() => {
     checkRoute();
-    if (!triggerBtn.isConnected) scheduleMount();
+    if (currentConvId && !triggerBtn.isConnected) scheduleMount();
   });
   mo.observe(document.body || document.documentElement, { childList: true, subtree: true });
   mountInlineButton();
