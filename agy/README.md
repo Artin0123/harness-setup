@@ -9,7 +9,7 @@
 ### 1. `agy/agy-metrics/`（`agy --hub` 一鍵啟動器、固定跳轉入口、本地遙測後端與油猴內嵌插件）
 - **主要用途**：專為 `agy --hub` 設計的零依賴單檔啟動器與本地遙測後端，搭配 Tampermonkey 油猴腳本（詳見 [`agy-metrics/README.md`](./agy-metrics/README.md)），直接解析本地 `conversations/*.db` 的 Protobuf 遙測資料並透過 `daemon/hub_<port>.json` 呼叫本地 Language Server `GetUserStatus` RPC 追蹤模型額度與登入帳號，無需安裝任何第三方套件（舊版 Remote Control 方案已封存至 [`archive/agy/agy-metrics-remote/`](../archive/agy/agy-metrics-remote/)）。
 - **核心設計**：
-  - **單檔啟動與固定網址跳轉**：執行 `server.py` 自動以 `AGY_ENABLE_HUB=1` 啟動 `agy --hub` 並於 `http://127.0.0.1:4789` 提供固定跳轉入口 `/hub`（依請求的 `Host` 自動 `302` 帶往最新 `#t=<token>`）；若已設定原生 `$env:ANTIGRAVITY_CDE = "true"` 則同步綁定 `0.0.0.0:4789` 開放區網連線；零自訂旗標，所有參數 100% 原樣透傳給 `agy --hub`，按 `Ctrl-C` 同時優雅關閉。
+  - **單檔啟動與固定網址跳轉**：執行 `server.py` 自動以 `AGY_ENABLE_HUB=1` 啟動 `agy --hub` 並於 `http://127.0.0.1:4789` 提供固定跳轉入口（依請求的 `Host` 自動 `302` 帶往最新 `#t=<token>`）；若已設定原生 `$env:ANTIGRAVITY_CDE = "true"` 則同步綁定 `0.0.0.0:4789` 開放區網連線；零自訂旗標，所有參數 100% 原樣透傳給 `agy --hub`，按 `Ctrl-C` 同時優雅關閉。
   - **內嵌快取命中率監控與輪次彙總**：透過 `agy-metrics-overlay.user.js`（`@grant none`）嵌在 Hub 對話框模型選擇器右側，以快取圖示與百分比顯示快取命中率，自動依 `location.hostname` 連線同主機 `4789` 埠；點擊展開模型名稱、帳號（儲存於本地 SQLite）與輪次明細表（含耗時、純串流 `TPS` 與請求前額度）。
 
 ### 2. `agy/login.ps1`（遠端裝置登入輔助）
@@ -56,7 +56,7 @@
   ```powershell
   agy plugin install https://github.com/Artin0123/harness-setup/tree/master/agy/agy-metrics
   ```
-- **安裝油猴腳本**：開啟 [GitHub Raw 油猴腳本](https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js) 安裝到 Tampermonkey 即可在 Hub 頁面內嵌顯示並自動檢查更新；電腦固定開 `http://localhost:4789/hub`、區網手機固定開 `http://<電腦區網IP>:4789/hub` 即可自動跳轉至最新 `#t=<token>`。
+- **安裝油猴腳本**：開啟 [GitHub Raw 油猴腳本](https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js) 安裝到 Tampermonkey 即可在 Hub 頁面內嵌顯示並自動檢查更新；電腦固定開 `http://localhost:4789`、區網手機固定開 `http://<電腦區網IP>:4789` 即可自動跳轉至最新 `#t=<token>`。
 - **VS Code 快捷鍵一鍵啟動範例（開啟區網，僅啟動服務）**：
   ```json
   "args": {
@@ -66,7 +66,7 @@
 - **VS Code 快捷鍵一鍵啟動範例（開啟區網 + 自動開啟瀏覽器）**：
   ```json
   "args": {
-    "text": "$env:ANTIGRAVITY_CDE = 'true'; Start-Job { $dl = (Get-Date).AddSeconds(30); while ((Get-Date) -lt $dl) { try { ([Net.Sockets.TcpClient]::new('127.0.0.1', 4789)).Close(); Start-Process http://localhost:4789/hub; break } catch { Start-Sleep -Milliseconds 100 } } } | Out-Null; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
+    "text": "$env:ANTIGRAVITY_CDE = 'true'; Start-Job { $dl = (Get-Date).AddSeconds(30); while ((Get-Date) -lt $dl) { try { ([Net.Sockets.TcpClient]::new('127.0.0.1', 4789)).Close(); Start-Process http://localhost:4789; break } catch { Start-Sleep -Milliseconds 100 } } } | Out-Null; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
   }
   ```
 

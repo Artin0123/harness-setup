@@ -426,12 +426,12 @@ class TestHttpEndpoints(unittest.TestCase):
             conn.close()
 
     def test_hub_redirect_waiting_then_ready(self):
-        status, headers, body = self._req("GET", "/hub", {"Host": "localhost:4789"})
+        status, headers, body = self._req("GET", "/", {"Host": "localhost:4789"})
         self.assertEqual(status, 503)
         self.assertIn(b"refresh", body.lower())
 
         server.HUB_STATE.update(4400, "deadbeef12345678")
-        status2, headers2, _ = self._req("GET", "/hub", {"Host": "192.168.1.99:4789"})
+        status2, headers2, _ = self._req("GET", "/", {"Host": "192.168.1.99:4789"})
         self.assertEqual(status2, 302)
         self.assertEqual(headers2.get("Location"), "http://192.168.1.99:4400/#t=deadbeef12345678")
 

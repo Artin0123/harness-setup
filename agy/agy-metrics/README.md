@@ -8,8 +8,8 @@
 
 - **單檔一鍵啟動 `agy --hub` + 固定入口跳轉**：
   - 執行 `server.py` 即自動設定 `AGY_ENABLE_HUB=1` 並以內建 TTY（Windows ConPTY / POSIX PTY）啟動原生 `agy --hub`，同步在 `http://127.0.0.1:4789` 提供本地遙測與固定跳轉服務；按下 `Ctrl-C` 同時優雅關閉兩端。
-  - 每次啟動時自動從 `agy --hub` 輸出擷取最新的隨機 `#t=<token>` 與實際埠號；瀏覽器只需固定開啟 **`http://localhost:4789/hub`**（或直接開 `http://localhost:4789/`），即自動 `302` 跳轉至 `http://<同Host>:<hubPort>/#t=<token>`。
-  - 若啟動前已設定原生區網環境變數 `$env:ANTIGRAVITY_CDE = "true"`（或 `CLOUD_WORKSTATIONS` / `GOOGLE_CLOUD_WORKSTATIONS` / `CLOUD_SHELL` 為 `true`），後端會自動同步綁定到 `0.0.0.0:4789` 並印出區網固定網址，手機只需固定書籤 `http://<電腦區網IP>:4789/hub` 即可直達最新 token。
+  - 每次啟動時自動從 `agy --hub` 輸出擷取最新的隨機 `#t=<token>` 與實際埠號；瀏覽器只需固定開啟 **`http://localhost:4789`**，即自動 `302` 跳轉至 `http://<同Host>:<hubPort>/#t=<token>`。
+  - 若啟動前已設定原生區網環境變數 `$env:ANTIGRAVITY_CDE = "true"`（或 `CLOUD_WORKSTATIONS` / `GOOGLE_CLOUD_WORKSTATIONS` / `CLOUD_SHELL` 為 `true`），後端會自動同步綁定到 `0.0.0.0:4789` 並印出區網固定網址，手機只需固定書籤 `http://<電腦區網IP>:4789` 即可直達最新 token。
   - **零自訂參數**：不攔截任何 CLI 旗標，傳給 `server.py` 的所有參數皆 100% 原樣透傳給原生 `agy --hub`（例如 `--hub-port 5500`；若變更預設 `4400` 埠，需在 Tampermonkey 腳本補上對應埠的 `@match`）。
 - **Hub 內嵌快取命中率指示器與明細面板（油猴腳本）**：
   - 內建 `agy-metrics-overlay.user.js`（`@grant none`，零跨域權限彈窗），直接嵌在 Hub 對話框模型選擇器右側，以快取層疊圖示與百分比顯示**快取命中率**（上下文用量由 Hub 原生指示器負責）。
@@ -37,7 +37,7 @@ agy plugin install https://github.com/Artin0123/harness-setup/tree/master/agy/ag
 
 ### 選配：VS Code 快捷鍵一鍵啟動
 
-僅啟動服務（搭配瀏覽器固定書籤 `http://localhost:4789/hub`）：
+僅啟動服務（搭配瀏覽器固定書籤 `http://localhost:4789`）：
 
 ```json
 "args": {
@@ -49,7 +49,7 @@ agy plugin install https://github.com/Artin0123/harness-setup/tree/master/agy/ag
 
 ```json
 "args": {
-  "text": "$env:ANTIGRAVITY_CDE = 'true'; Start-Job { $dl = (Get-Date).AddSeconds(30); while ((Get-Date) -lt $dl) { try { ([Net.Sockets.TcpClient]::new('127.0.0.1', 4789)).Close(); Start-Process http://localhost:4789/hub; break } catch { Start-Sleep -Milliseconds 100 } } } | Out-Null; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
+  "text": "$env:ANTIGRAVITY_CDE = 'true'; Start-Job { $dl = (Get-Date).AddSeconds(30); while ((Get-Date) -lt $dl) { try { ([Net.Sockets.TcpClient]::new('127.0.0.1', 4789)).Close(); Start-Process http://localhost:4789; break } catch { Start-Sleep -Milliseconds 100 } } } | Out-Null; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
 }
 ```
 

@@ -1047,7 +1047,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
-        if parsed.path in ("/", "/hub"):
+        if parsed.path == "/":
             self._send_hub_redirect()
         elif parsed.path == "/api/active":
             cid = (
@@ -1457,7 +1457,7 @@ def main(argv: list[str] | None = None) -> int:
     start_quota_watcher()
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    fixed_local_url = f"http://localhost:{DEFAULT_PORT}/hub"
+    fixed_local_url = f"http://localhost:{DEFAULT_PORT}"
     lan_ip = detect_lan_ipv4() if lan_mode else ""
 
     cmd = build_hub_command(exe, extra_args)
@@ -1485,7 +1485,7 @@ def main(argv: list[str] | None = None) -> int:
                 if HUB_STATE.update(hub_port, hub_token):
                     print(f"  ➜  Fixed URL (local):     {fixed_local_url}", flush=True)
                     if lan_ip:
-                        print(f"  ➜  Fixed URL (LAN):       http://{lan_ip}:{DEFAULT_PORT}/hub", flush=True)
+                        print(f"  ➜  Fixed URL (LAN):       http://{lan_ip}:{DEFAULT_PORT}", flush=True)
 
     pump_thread = threading.Thread(target=_pump_output, daemon=True)
     pump_thread.start()
