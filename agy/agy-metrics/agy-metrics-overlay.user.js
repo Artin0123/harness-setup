@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         agy-metrics Hub 內嵌遙測監控
 // @namespace    https://github.com/Artin0123/harness-setup
-// @version      3.0.1
+// @version      3.0.2
 // @description  在 Antigravity Hub 對話框模型選擇器右側內嵌快取命中率指示器，點擊展開模型、帳號、輪次統計與請求前額度，自動對應同主機 4789 後端（支援區網與手機）。
 // @updateURL    https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @downloadURL  https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
@@ -193,7 +193,7 @@
       flex-direction: column;
     }
     .table-inner {
-      min-width: 700px;
+      min-width: 740px;
       flex: 1;
       min-height: 0;
       display: flex;
@@ -219,7 +219,7 @@
       width: 100%;
       border-collapse: collapse;
       table-layout: fixed;
-      font-size: 13px;
+      font-size: 14px;
     }
     col:nth-child(1) { width: 15%; }
     col:nth-child(2) { width: 9%; }
@@ -239,7 +239,7 @@
     th {
       color: #c2cadb;
       font-weight: 600;
-      font-size: 12.5px;
+      font-size: 14px;
     }
     .table-body td {
       color: #e6e9f0;
@@ -258,14 +258,14 @@
       color: #ff9e9e;
       padding: 8px 12px;
       border-radius: 8px;
-      font-size: 13px;
+      font-size: 14px;
       flex-shrink: 0;
     }
 
     .status-box {
       padding: 10px 6px;
       color: #c2cadb;
-      font-size: 13.5px;
+      font-size: 14px;
       text-align: center;
     }
   `;
@@ -299,8 +299,7 @@
     id: TRIGGER_ID,
     type: 'button',
     title: '快取命中率（點擊展開對話遙測明細）',
-    className: 'no-focus-agent-input inline-flex items-center justify-center rounded-md text-xs text-muted-foreground hover:text-foreground hover:bg-secondary/60 transition-colors cursor-pointer',
-    style: 'display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 8px;border:none;background:transparent;flex-shrink:0;user-select:none;',
+    className: 'no-focus-agent-input inline-flex items-center justify-center h-7 gap-1.5 rounded-full px-2 text-xs text-secondary-foreground bg-transparent border-0 hover:bg-secondary transition-colors cursor-pointer select-none outline-none shrink-0',
   }, iconSvg, inlineLabelEl);
 
   // State
@@ -337,15 +336,26 @@
 
   const findComposerEl = () => {
     let el = triggerBtn.parentElement;
-    let best = null;
+    let fallback = null;
     while (el && el !== document.body) {
       const r = el.getBoundingClientRect();
-      if (r.width >= 300 && r.height >= 40 && r.height <= 420 && r.bottom >= window.innerHeight - 120) {
-        best = el;
+      if (r.height > 420) break;
+      if (r.width >= 240 && r.height >= 40) {
+        const hasInput = Boolean(el.querySelector('textarea, [contenteditable="true"], [role="textbox"]'));
+        if (hasInput) {
+          if (!fallback) fallback = el;
+          const cs = getComputedStyle(el);
+          const hasBorder = parseFloat(cs.borderTopWidth) > 0 || parseFloat(cs.borderLeftWidth) > 0;
+          const hasRadius = parseFloat(cs.borderTopLeftRadius) > 0;
+          const hasBg = cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent';
+          if (hasBorder || (hasRadius && hasBg)) {
+            return el;
+          }
+        }
       }
       el = el.parentElement;
     }
-    return best;
+    return fallback;
   };
 
   const getTopHeaderBottom = () => {
@@ -399,6 +409,7 @@
     isOpen = nextOpen;
     panelEl.classList.toggle('open', isOpen);
     triggerBtn.classList.toggle('bg-secondary', isOpen);
+    triggerBtn.classList.toggle('bg-transparent', !isOpen);
     if (isOpen) {
       lastRenderKey = '';
       render();
