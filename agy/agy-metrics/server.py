@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Local telemetry & Quota Tracker backend for the agy-metrics userscript."""
+"""All-in-one local Hub launcher, fixed-URL redirector, and telemetry/quota backend for agy --hub."""
 
-import argparse
+import codecs
 import ctypes
 import ctypes.wintypes as wt
 import json
 import os
 import re
 import shutil
+import signal
+import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -23,15 +26,17 @@ from urllib.parse import parse_qs, urlparse
 BASE_DIR = Path.home() / ".gemini" / "antigravity-cli"
 PLUGIN_DATA_DIR = BASE_DIR / "plugin_data" / "agy-metrics"
 QUOTA_DB_PATH = PLUGIN_DATA_DIR / "agy_metrics_quota.db"
-CLOUDCODE_BASE = "https://daily-cloudcode-pa.googleapis.com"
-CLOUDCODE_PROJECT = "aicode-consumers"
-USER_AGENT = "antigravity/1.5.20"
+DEFAULT_PORT = 4789
 
 # Quota snapshot constants
 WATCHER_POLL_INTERVAL_SEC = 0.5
-AUTH_CHECK_INTERVAL_SEC = 3.0
 QUOTA_RETRY_DELAYS_SEC = (2.0,)  # max 1 retry, 2s interval
 _USER_INPUT_STEP_TYPE = 14
+
+_ANSI_RE = re.compile(
+    r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]"
+)
+_HUB_URL_RE = re.compile(r"https?://[^\s/]+:(\d+)/#t=([A-Za-z0-9_-]{8,128})")
 
 
 # ---------------------------------------------------------------------------
@@ -129,13 +134,6 @@ def parse_gen_row(idx: int, data: bytes) -> dict | None:
     ttft = parse_duration(m1, 11)
     streaming = parse_duration(m1, 12)
 
-    max_ctx = 0
-    if 9 in m1:
-        m9 = parse_pb(m1[9][0])
-        if 10 in m9:
-            m10 = parse_pb(m9[10][0])
-            max_ctx = m10.get(4, [0])[0]
-
     last_step_index = -1
     if 20 in m1:
         for kv_buf in m1[20]:
@@ -150,7 +148,6 @@ def parse_gen_row(idx: int, data: bytes) -> dict | None:
                     pass
                 break
 
-    total_ctx = uncached_in + cached_in
     tps = (
         (total_out / streaming)
         if (total_out > 0 and streaming and streaming > 0)
@@ -172,11 +169,8 @@ def parse_gen_row(idx: int, data: bytes) -> dict | None:
         "model": model_name,
         "uncachedIn": uncached_in,
         "cachedIn": cached_in,
-        "contextTokens": total_ctx,
-        "maxContextTokens": max_ctx,
         "totalOut": total_out,
-        "duration": (ttft or 0.0)
-        + (streaming or 0.0),  # time to first token + streaming
+        "duration": (ttft or 0.0) + (streaming or 0.0),
         "streaming": streaming,
         "tps": tps,
     }
@@ -198,7 +192,7 @@ def parse_step_time(meta_blob: bytes | None) -> str:
 
 
 def aggregate_requests(reqs: list[dict]) -> dict:
-    """Sum request stats. durSum is total request time; tps uses streaming time only (pure generation speed)."""
+    """Sum request stats. durSum is total request time; tps uses streaming time only."""
     cached_in = sum(r["cachedIn"] for r in reqs)
     uncached_in = sum(r["uncachedIn"] for r in reqs)
     total_out = sum(r["totalOut"] for r in reqs)
@@ -220,8 +214,6 @@ def group_by_turns(
             {
                 "turnNo": 1,
                 "requestCount": len(requests),
-                "startReq": 1,
-                "endReq": len(requests),
                 "model": requests[-1].get("model", ""),
                 **aggregate_requests(requests),
                 "time": "—",
@@ -243,19 +235,14 @@ def group_by_turns(
         buckets[turn_idx].append(r)
 
     turns = []
-    cum_reqs = 0
     for i in range(len(user_steps)):
         reqs = buckets[i]
         if not reqs:
             continue
-        start_req = cum_reqs + 1
-        cum_reqs += len(reqs)
         turns.append(
             {
                 "turnNo": i + 1,
                 "requestCount": len(reqs),
-                "startReq": start_req,
-                "endReq": cum_reqs,
                 "model": reqs[-1].get("model", ""),
                 **aggregate_requests(reqs),
                 "time": user_steps[i][1],
@@ -348,11 +335,10 @@ def inspect_conversation(cid: str) -> dict | None:
     return result
 
 
-def snapshot_signature() -> tuple:
+def snapshot_signature() -> tuple[int, int, int]:
     conv_dir = BASE_DIR / "conversations"
     newest = 0
     count = 0
-    newest_cid = ""
     if conv_dir.is_dir():
         try:
             with os.scandir(conv_dir) as entries:
@@ -364,244 +350,59 @@ def snapshot_signature() -> tuple:
                             ns = entry.stat().st_mtime_ns
                             if ns > newest:
                                 newest = ns
-                                newest_cid = name.split(".", 1)[0]
                         except OSError:
                             pass
         except OSError:
             pass
-    sum_db = BASE_DIR / "conversation_summaries.db"
-    sum_ns = 0
-    if sum_db.is_file():
-        try:
-            sum_ns = sum_db.stat().st_mtime_ns
-        except OSError:
-            pass
-    return (count, newest, sum_ns, newest_cid, STEP_WATCHER.wal_sig())
+    return (count, newest, STEP_WATCHER.wal_sig())
 
 
 # ---------------------------------------------------------------------------
-# Direct OAuth Token Reader & v1internal Quota Tracker (Scheme D)
+# Local Language Server Discovery & Quota/Account RPC (GetUserStatus)
 # ---------------------------------------------------------------------------
-
-
-def _parse_iso_ts(val: str | None) -> float:
-    if not val:
-        return 0.0
-    try:
-        s = val.strip()
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        # Trim sub-microsecond nanoseconds if present (e.g. .8819952+08:00)
-        if "." in s:
-            head, tail = s.split(".", 1)
-            tz_pos = max(tail.find("+"), tail.find("-"))
-            if tz_pos != -1:
-                frac, tz = tail[:tz_pos][:6], tail[tz_pos:]
-                s = f"{head}.{frac}{tz}"
-            else:
-                s = f"{head}.{tail[:6]}"
-        return datetime.fromisoformat(s).timestamp()
-    except Exception:
-        return 0.0
-
-
-def _read_windows_credential(target: str) -> str | None:
-    if os.name != "nt":
-        return None
-    try:
-
-        class CREDENTIAL(ctypes.Structure):
-            _fields_ = [
-                ("Flags", wt.DWORD),
-                ("Type", wt.DWORD),
-                ("TargetName", wt.LPWSTR),
-                ("Comment", wt.LPWSTR),
-                ("LastWritten", wt.FILETIME),
-                ("CredentialBlobSize", wt.DWORD),
-                ("CredentialBlob", ctypes.POINTER(ctypes.c_byte)),
-                ("Persist", wt.DWORD),
-                ("AttributeCount", wt.DWORD),
-                ("Attributes", ctypes.c_void_p),
-                ("TargetAlias", wt.LPWSTR),
-                ("UserName", wt.LPWSTR),
-            ]
-
-        advapi32 = ctypes.windll.advapi32
-        advapi32.CredReadW.argtypes = [
-            wt.LPWSTR,
-            wt.DWORD,
-            wt.DWORD,
-            ctypes.POINTER(ctypes.POINTER(CREDENTIAL)),
-        ]
-        advapi32.CredReadW.restype = wt.BOOL
-        advapi32.CredFree.argtypes = [ctypes.c_void_p]
-
-        pcred = ctypes.POINTER(CREDENTIAL)()
-        if not advapi32.CredReadW(target, 1, 0, ctypes.byref(pcred)):
-            return None
-        try:
-            raw = ctypes.string_at(
-                pcred.contents.CredentialBlob, pcred.contents.CredentialBlobSize
-            )
-            return raw.decode("utf-8", errors="ignore")
-        finally:
-            advapi32.CredFree(pcred)
-    except Exception:
-        return None
-
-
-_AUTH_EMAIL_RE = re.compile(
-    r"authenticated successfully as ([^\s@,;)\]]+@[^\s@,;)\]]+)"
-)
-_SEND_CID_RE = re.compile(
-    r"SEND_USER_CASCADE_MESSAGE_LATENCY\b.*?cascade_id:([0-9a-fA-F-]{8,64})"
-)
-_LOGOUT_MARKER = "Logging out current user"
-_CLI_LOG_CACHE: dict[str, tuple[int, int, dict[str, str], str]] = {}
-_CLI_LOG_CACHE_LOCK = threading.Lock()
 
 
 def _norm_email(val: str | None) -> str:
     return val.strip().lower() if isinstance(val, str) else ""
 
 
-def _parse_cli_log_cached(log_file: Path) -> tuple[dict[str, str], str]:
-    """Parse a single agy cli-*.log into ({cid_lower: last_request_email}, final_auth_email)."""
+def _safe_mtime_ns(path: Path) -> int:
     try:
-        st = log_file.stat()
+        return path.stat().st_mtime_ns
     except OSError:
-        return {}, ""
-    key = str(log_file)
-    with _CLI_LOG_CACHE_LOCK:
-        cached = _CLI_LOG_CACHE.get(key)
-        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            return cached[2], cached[3]
-
-    try:
-        text = log_file.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return {}, ""
-
-    conv_emails: dict[str, str] = {}
-    cur_email = ""
-    for line in text.splitlines():
-        if _LOGOUT_MARKER in line:
-            cur_email = ""
-            continue
-        if "authenticated successfully as" in line:
-            m_auth = _AUTH_EMAIL_RE.search(line)
-            if m_auth:
-                cur_email = m_auth.group(1).strip().rstrip(".")
-                continue
-        if cur_email and "cascade_id:" in line:
-            m_cid = _SEND_CID_RE.search(line)
-            if m_cid:
-                conv_emails[m_cid.group(1).lower()] = cur_email
-
-    with _CLI_LOG_CACHE_LOCK:
-        if len(_CLI_LOG_CACHE) > 512:
-            _CLI_LOG_CACHE.clear()
-        _CLI_LOG_CACHE[key] = (st.st_mtime_ns, st.st_size, conv_emails, cur_email)
-    return conv_emails, cur_email
+        return 0
 
 
-def get_latest_cli_log_email(log_dir: Path | None = None, limit: int = 10) -> str:
-    """Return the most recent authenticated account email seen in agy cli-*.log files."""
-    directory = log_dir or (BASE_DIR / "log")
-    if not directory.is_dir():
-        return ""
-    logs = sorted(directory.glob("cli-*.log"), key=lambda p: p.name, reverse=True)[
-        :limit
-    ]
-    for log_file in logs:
-        _, final_email = _parse_cli_log_cached(log_file)
-        if final_email:
-            return final_email
-    return ""
-
-
-def get_conversation_last_account(cid: str, log_dir: Path | None = None) -> str:
-    """Return the Google account email used for the latest user request of `cid` from agy cli-*.log."""
-    target = (cid or "").strip().lower()
-    if not target:
-        return ""
-    directory = log_dir or (BASE_DIR / "log")
-    if not directory.is_dir():
-        return ""
-    logs = sorted(directory.glob("cli-*.log"), key=lambda p: p.name, reverse=True)
-    for log_file in logs:
-        conv_emails, _ = _parse_cli_log_cached(log_file)
-        email = conv_emails.get(target)
-        if email:
-            return email
-    return ""
-
-
-def read_oauth_token(
-    base_dir: Path | None = None,
-    log_dir: Path | None = None,
-) -> tuple[str | None, str | None, str | None]:
-    """Return (access_token, expiry_iso, email) following agy ChainedAuth precedence.
-
-    Prefers Windows Credential Manager (keyring) on desktop and falls back to
-    `antigravity-oauth-token` (SSH). When both exist with different emails,
-    disambiguates using the latest active cli-*.log auth event.
-    """
-    root = base_dir or BASE_DIR
-    file_cand: tuple[float, str, str | None, str | None] | None = None
-    cred_cand: tuple[float, str, str | None, str | None] | None = None
-
-    token_file = root / "antigravity-oauth-token"
-    if token_file.is_file():
+def read_hub_discovery(
+    hub_port: int | None = None,
+    daemon_dir: Path | None = None,
+) -> tuple[int, str] | None:
+    """Read (http_port, csrf_token) from ~/.gemini/antigravity-cli/daemon/hub_<port>.json."""
+    directory = daemon_dir or (BASE_DIR / "daemon")
+    candidates: list[Path] = []
+    if hub_port:
+        p = directory / f"hub_{hub_port}.json"
+        if p.is_file():
+            candidates.append(p)
+    if not candidates and directory.is_dir():
         try:
-            parsed = json.loads(token_file.read_text(encoding="utf-8", errors="ignore"))
-            tok = (parsed.get("token") or {}).get("access_token")
-            if tok:
-                exp_s = (parsed.get("token") or {}).get("expiry")
-                file_cand = (
-                    _parse_iso_ts(exp_s),
-                    tok,
-                    exp_s,
-                    parsed.get("id_token_email"),
-                )
+            candidates = sorted(
+                directory.glob("hub_*.json"),
+                key=_safe_mtime_ns,
+                reverse=True,
+            )
+        except OSError:
+            candidates = []
+    for path in candidates:
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+            port = int(parsed.get("httpPort") or 0)
+            csrf = str(parsed.get("csrfToken") or "").strip()
+            if port > 0 and csrf:
+                return port, csrf
         except Exception:
-            pass
-
-    if base_dir is None:
-        raw_cred = _read_windows_credential("gemini:antigravity")
-        if raw_cred:
-            try:
-                parsed = json.loads(raw_cred)
-                tok = (parsed.get("token") or {}).get("access_token")
-                if tok:
-                    exp_s = (parsed.get("token") or {}).get("expiry")
-                    cred_cand = (
-                        _parse_iso_ts(exp_s),
-                        tok,
-                        exp_s,
-                        parsed.get("id_token_email"),
-                    )
-            except Exception:
-                pass
-
-    if cred_cand and not file_cand:
-        _, tok, exp_s, email = cred_cand
-        return (tok, exp_s, email)
-    if file_cand and not cred_cand:
-        _, tok, exp_s, email = file_cand
-        return (tok, exp_s, email)
-    if not cred_cand and not file_cand:
-        return (None, None, None)
-
-    if _norm_email(cred_cand[3]) == _norm_email(file_cand[3]):
-        best = file_cand if file_cand[0] > cred_cand[0] else cred_cand
-        return (best[1], best[2], best[3])
-
-    resolved_log_dir = log_dir if log_dir is not None else (root / "log")
-    log_email = _norm_email(get_latest_cli_log_email(resolved_log_dir))
-    if log_email and log_email == _norm_email(file_cand[3]):
-        return (file_cand[1], file_cand[2], file_cand[3])
-    return (cred_cand[1], cred_cand[2], cred_cand[3])
+            continue
+    return None
 
 
 def find_agy_executable() -> str | None:
@@ -621,73 +422,6 @@ def find_agy_executable() -> str | None:
     return shutil.which("agy")
 
 
-def trigger_agy_token_refresh(timeout: float = 12.0) -> bool:
-    """Invoke `agy models` hidden to refresh the OAuth access_token via refresh_token."""
-    exe = find_agy_executable()
-    if not exe:
-        return False
-    kwargs: dict = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "timeout": timeout,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-    try:
-        res = subprocess.run([exe, "models"], **kwargs)
-        return res.returncode == 0
-    except Exception:
-        return False
-
-
-def _win32_list_agy_pids() -> list[int]:
-    """Return PIDs of all running agy.exe processes via Win32 Toolhelp32 snapshot."""
-    TH32CS_SNAPPROCESS = 0x00000002
-    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-
-    class PROCESSENTRY32W(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wt.DWORD),
-            ("cntUsage", wt.DWORD),
-            ("th32ProcessID", wt.DWORD),
-            ("th32DefaultHeapID", ctypes.c_size_t),
-            ("th32ModuleID", wt.DWORD),
-            ("cntThreads", wt.DWORD),
-            ("th32ParentProcessID", wt.DWORD),
-            ("pcPriClassBase", wt.LONG),
-            ("dwFlags", wt.DWORD),
-            ("szExeFile", wt.WCHAR * 260),
-        ]
-
-    k32 = ctypes.windll.kernel32
-    k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
-    k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
-    k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-    k32.Process32FirstW.restype = wt.BOOL
-    k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-    k32.Process32NextW.restype = wt.BOOL
-    k32.CloseHandle.argtypes = [wt.HANDLE]
-    k32.CloseHandle.restype = wt.BOOL
-
-    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-    if snap == INVALID_HANDLE_VALUE or not snap:
-        return []
-    pids: list[int] = []
-    try:
-        pe = PROCESSENTRY32W()
-        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-        if k32.Process32FirstW(snap, ctypes.byref(pe)):
-            while True:
-                if pe.szExeFile.lower() == "agy.exe":
-                    pids.append(pe.th32ProcessID)
-                if not k32.Process32NextW(snap, ctypes.byref(pe)):
-                    break
-    finally:
-        k32.CloseHandle(snap)
-    return pids
-
-
 def model_family(model_name: str) -> str:
     """Quota is shared per family: 'gemini' or '3p' (Claude / GPT)."""
     low = (model_name or "").lower()
@@ -698,27 +432,32 @@ def model_family(model_name: str) -> str:
     )
 
 
-def parse_available_models_quota(data: dict | None) -> dict[str, float]:
-    """Map CloudCode fetchAvailableModels response to {"gemini": float, "3p": float}."""
-    out: dict[str, float] = {}
-    models = (data or {}).get("models")
-    if not isinstance(models, dict):
-        return out
-    for model_id, info in models.items():
-        if not isinstance(info, dict):
+def parse_user_status_quota(data: dict | None) -> tuple[dict[str, float], str]:
+    """Parse local LS GetUserStatus response into ({"gemini": float, "3p": float}, email)."""
+    us = (data or {}).get("userStatus")
+    if not isinstance(us, dict):
+        return {}, ""
+    email = _norm_email(us.get("email"))
+    configs = (us.get("cascadeModelConfigData") or {}).get("clientModelConfigs")
+    if not isinstance(configs, list):
+        return {}, email
+    buckets: dict[str, float] = {}
+    for cfg in configs:
+        if not isinstance(cfg, dict) or cfg.get("disabled"):
             continue
-        low = str(model_id).lower()
-        if low.startswith("tab_") or low.endswith("-disabled"):
-            continue
-        qi = info.get("quotaInfo")
+        qi = cfg.get("quotaInfo")
         if not isinstance(qi, dict):
             continue
         frac = qi.get("remainingFraction")
         if frac is None:
             continue
-        family = "gemini" if "gemini" in low else "3p"
-        out.setdefault(family, float(frac))
-    return out
+        label = str(cfg.get("label") or "").lower()
+        model_id = str((cfg.get("modelOrAlias") or {}).get("model") or "").lower()
+        if label.startswith("tab_") or model_id.startswith("tab_"):
+            continue
+        family = "gemini" if ("gemini" in label or "gemini" in model_id) else "3p"
+        buckets.setdefault(family, float(frac))
+    return buckets, email
 
 
 class ConversationStepWatcher:
@@ -843,16 +582,13 @@ class ConversationStepWatcher:
 
 
 class QuotaTracker:
-    """Event-driven pre-request quota snapshot fetcher & per-turn tracker."""
+    """Event-driven pre-request quota & account tracker backed by local LS GetUserStatus RPC and SQLite."""
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
         self._lock = threading.Lock()
-        self._cli_refresh_lock = threading.Lock()
-        self._last_cli_refresh_ts: float = 0.0
         self._last_fetch_ts: float = 0.0
-        self._last_token: str | None = None
-        self._last_email: str | None = None
+        self._last_email: str = ""
         self._has_3p_quota: bool = False
         self._error: str | None = None
         self._version: int = 0
@@ -872,29 +608,22 @@ class QuotaTracker:
                     turn_time TEXT NOT NULL,
                     expected_turn_no INTEGER NOT NULL,
                     turn_no INTEGER,
-                    quotas_json TEXT
+                    quotas_json TEXT,
+                    account_email TEXT
                 )
                 """)
+            cols = {
+                r[1]
+                for r in conn.execute("PRAGMA table_info(turn_quotas)").fetchall()
+            }
+            if "account_email" not in cols:
+                conn.execute("ALTER TABLE turn_quotas ADD COLUMN account_email TEXT")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_tq_conv ON turn_quotas(conversation_id)"
             )
             conn.commit()
         finally:
             conn.close()
-
-    def _post_v1(self, path: str, token: str, payload: dict) -> dict:
-        req = urllib.request.Request(
-            f"{CLOUDCODE_BASE}{path}",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-                "User-Agent": USER_AGENT,
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode("utf-8"))
 
     def mark_done(self, row_id: int) -> None:
         with self._lock:
@@ -904,145 +633,71 @@ class QuotaTracker:
         with self._lock:
             return bool(self._in_flight_ids)
 
-    def sync_auth_state(self) -> bool:
-        """Update local auth state without calling the quota API; clears stale errors on switch."""
-        tok, _, email = read_oauth_token()
-        curr_email = _norm_email(email)
-        with self._lock:
-            prev_tok = self._last_token
-            prev_email = _norm_email(self._last_email)
-            changed = bool(
-                (curr_email and prev_email and curr_email != prev_email)
-                or (self._error and tok and tok != prev_tok)
-            )
-            if not changed:
-                return False
-            self._last_token = tok
-            if curr_email:
-                self._last_email = curr_email
-            self._has_3p_quota = False
-            self._error = None
-            self._version += 1
-            return True
-
-    def has_auth_change(self) -> bool:
-        with self._lock:
-            prev_tok = self._last_token
-            prev_email = _norm_email(self._last_email)
-            errored = bool(self._error)
-        tok, _, email = read_oauth_token()
-        curr_email = _norm_email(email)
-        if curr_email and prev_email and curr_email != prev_email:
-            return True
-        if errored and tok and tok != prev_tok:
-            return True
-        return False
-
-    def _fetch_buckets(self, token: str) -> dict[str, float]:
-        data = self._post_v1(
-            "/v1internal:fetchAvailableModels",
-            token,
-            {"project": CLOUDCODE_PROJECT},
+    def _call_get_user_status(self, port: int, csrf_token: str) -> dict:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus",
+            data=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "X-Codeium-Csrf-Token": csrf_token,
+            },
+            method="POST",
         )
-        return parse_available_models_quota(data)
-
-    def _try_cli_refresh_token(
-        self, stale_token: str
-    ) -> tuple[str | None, str | None, str | None]:
-        """Auto-refresh expired OAuth token via `agy models` (rate-limited to once per 60s)."""
-        with self._cli_refresh_lock:
-            tok, exp, email = read_oauth_token()
-            if tok and tok != stale_token:
-                return (tok, exp, email)
-            now = time.time()
-            if now - self._last_cli_refresh_ts < 60.0:
-                return (None, None, None)
-            self._last_cli_refresh_ts = now
-            if not trigger_agy_token_refresh():
-                return (None, None, None)
-            tok, exp, email = read_oauth_token()
-            if tok and tok != stale_token:
-                return (tok, exp, email)
-            return (None, None, None)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
 
     def _fetch_snapshot(
         self, force: bool = False, min_interval: float = 0.0, bypass_cooldown: bool = False
-    ) -> dict[str, float] | None:
+    ) -> tuple[dict[str, float] | None, str]:
         now = time.time()
-        token, _, email = read_oauth_token()
         with self._lock:
-            token_changed = bool(token and token != self._last_token)
-            curr_email = _norm_email(email)
-            prev_email = _norm_email(self._last_email)
-            email_changed = bool(curr_email and prev_email and curr_email != prev_email)
             cooldown = 0.0 if bypass_cooldown else (2.0 if force else min_interval)
-            if (
-                not token_changed
-                and not email_changed
-                and cooldown > 0.0
-                and (now - self._last_fetch_ts < cooldown)
-            ):
-                return None
+            if cooldown > 0.0 and (now - self._last_fetch_ts < cooldown):
+                return None, self._last_email
             self._last_fetch_ts = now
-            self._last_token = token
-            if curr_email:
-                self._last_email = curr_email
-            if token_changed or email_changed:
-                self._has_3p_quota = False
 
-        if not token:
+        hub_port, _ = HUB_STATE.get()
+        disc = read_hub_discovery(hub_port=hub_port)
+        if not disc:
             with self._lock:
-                self._error = "找不到 OAuth Token（請先啟動 agy 登入）"
-            return None
+                self._error = "找不到本地 Hub 探索檔（請確認 agy --hub 已啟動）"
+            return None, ""
 
-        buckets: dict[str, float] = {}
-        err_msg: str | None = None
+        port, csrf = disc
         try:
-            buckets = self._fetch_buckets(token)
+            data = self._call_get_user_status(port, csrf)
+            buckets, email = parse_user_status_quota(data)
         except urllib.error.HTTPError as e:
-            if e.code == 401:
-                new_tok, _, new_email = self._try_cli_refresh_token(token)
-                if new_tok:
-                    token, email = new_tok, new_email
-                    with self._lock:
-                        self._last_token = token
-                    try:
-                        buckets = self._fetch_buckets(token)
-                    except urllib.error.HTTPError as e2:
-                        err_msg = f"Quota API HTTP {e2.code}"
-                    except Exception as e2:
-                        err_msg = f"Quota API 錯誤: {e2}"
-                else:
-                    err_msg = "Token 已過期（自動刷新失敗，請重新登入 agy）"
-            else:
-                err_msg = f"Quota API HTTP {e.code}"
-        except Exception as e:
-            err_msg = f"Quota API 錯誤: {e}"
-
-        if err_msg:
             with self._lock:
-                self._error = err_msg
-            return None
+                self._error = f"本地 RPC HTTP {e.code}"
+            return None, ""
+        except Exception as e:
+            with self._lock:
+                self._error = f"本地 RPC 錯誤: {e}"
+            return None, ""
 
         with self._lock:
             self._error = None
             self._has_3p_quota = "3p" in buckets
-            curr_email = _norm_email(email)
-            if curr_email:
-                self._last_email = curr_email
-        return buckets
+            if email:
+                self._last_email = email
+        return buckets, email
 
     def refresh(self, force: bool = False, min_interval: float = 2.0) -> bool:
-        if self._fetch_snapshot(force=force, min_interval=min_interval) is None:
+        buckets, _ = self._fetch_snapshot(force=force, min_interval=min_interval)
+        if buckets is None:
             return False
         with self._lock:
             self._version += 1
         return True
 
     def record_pending_turn(self, cid: str, ts: float, turn_time: str) -> int:
-        """Create a pending pre-request quota row as soon as the user sends a message."""
+        """Create a pending pre-request quota & account row as soon as the user sends a message."""
         info = inspect_conversation(cid)
         max_db = max((t.get("turnNo", 0) for t in (info or {}).get("turns") or []), default=0)
+        with self._lock:
+            acct = self._last_email or None
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         try:
             row = conn.execute(
@@ -1051,8 +706,8 @@ class QuotaTracker:
             ).fetchone()
             expected = max(max_db, row[0] if row else 0) + 1
             cur = conn.execute(
-                "INSERT INTO turn_quotas (ts, conversation_id, turn_time, expected_turn_no) VALUES (?, ?, ?, ?)",
-                (ts, cid, turn_time, expected),
+                "INSERT INTO turn_quotas (ts, conversation_id, turn_time, expected_turn_no, account_email) VALUES (?, ?, ?, ?, ?)",
+                (ts, cid, turn_time, expected, acct),
             )
             conn.commit()
             row_id = int(cur.lastrowid)
@@ -1064,18 +719,19 @@ class QuotaTracker:
         return row_id
 
     def fetch_for_pending(self, row_id: int) -> bool:
-        """Fetch pre-request remaining quota once and store it on the pending turn row."""
-        buckets = self._fetch_snapshot(bypass_cooldown=True)
+        """Fetch pre-request remaining quota & account email from local LS GetUserStatus RPC."""
+        buckets, email = self._fetch_snapshot(bypass_cooldown=True)
         if not buckets:
             with self._lock:
                 self._version += 1
             return False
         qmap = dict(buckets)
+        acct = _norm_email(email) or None
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         try:
             conn.execute(
-                "UPDATE turn_quotas SET quotas_json = ? WHERE id = ?",
-                (json.dumps(qmap), row_id),
+                "UPDATE turn_quotas SET quotas_json = ?, account_email = COALESCE(?, account_email) WHERE id = ?",
+                (json.dumps(qmap), acct, row_id),
             )
             conn.commit()
         finally:
@@ -1085,13 +741,14 @@ class QuotaTracker:
         return True
 
     def resolve_and_attach_turns(self, cid: str, metrics: dict | None) -> dict | None:
-        """Bind pending quota rows to confirmed DB turns and prepend any still-pending turns."""
+        """Bind pending quota rows to confirmed DB turns, prepend pending turns, and attach latest account."""
         if not cid:
             return metrics
         conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=2.0)
         try:
             rows = conn.execute(
-                "SELECT id, ts, turn_time, expected_turn_no, turn_no, quotas_json FROM turn_quotas WHERE conversation_id = ? ORDER BY ts ASC, id ASC",
+                "SELECT id, ts, turn_time, expected_turn_no, turn_no, quotas_json, account_email "
+                "FROM turn_quotas WHERE conversation_id = ? ORDER BY ts ASC, id ASC",
                 (cid,),
             ).fetchall()
         finally:
@@ -1106,7 +763,10 @@ class QuotaTracker:
         unbound: list[tuple] = []
         max_bound_id = 0
         cid_has_3p: bool | None = None
-        for row_id, rts, ttime, exp_no, turn_no, qjson in rows:
+        last_account = ""
+        for row_id, rts, ttime, exp_no, turn_no, qjson, acct in rows:
+            if acct and isinstance(acct, str) and acct.strip():
+                last_account = acct.strip()
             qmap = json.loads(qjson) if qjson else {}
             if qmap:
                 cid_has_3p = "3p" in qmap
@@ -1123,7 +783,6 @@ class QuotaTracker:
         for t in available_turns:
             tno = int(t["turnNo"])
             ttime_db = t.get("time") or ""
-            # Prefer exact timestamp match (handles cancelled/empty prior turns), then oldest eligible
             cand = next(
                 (item for item in unbound if item[0] not in matched_ids and item[2] == ttime_db),
                 None,
@@ -1142,7 +801,6 @@ class QuotaTracker:
             if item[0] in matched_ids:
                 continue
             if item[0] < max_bound_id:
-                # An older pending row skipped by a newer bound turn (cancelled/empty turn)
                 newly_bound.append((-1, item[0]))
             else:
                 still_pending.append(item)
@@ -1182,6 +840,8 @@ class QuotaTracker:
         out["turns"] = turns_out
         if cid_has_3p is not None:
             out["_has3pQuota"] = cid_has_3p
+        if last_account:
+            out["_accountEmail"] = last_account
         return out
 
     def error(self) -> str | None:
@@ -1197,14 +857,81 @@ class QuotaTracker:
             return self._version
 
 
+# ---------------------------------------------------------------------------
+# Hub State & Fixed-URL Redirector
+# ---------------------------------------------------------------------------
+
+
+def extract_hub_endpoint(line: str) -> tuple[int, str] | None:
+    """Extract (port, token) from an `agy --hub` output line containing `http://...:<port>/#t=<token>`."""
+    clean = _ANSI_RE.sub("", line or "")
+    m = _HUB_URL_RE.search(clean)
+    if not m:
+        return None
+    try:
+        return int(m.group(1)), m.group(2)
+    except ValueError:
+        return None
+
+
+def parse_host_header(host_header: str | None) -> str:
+    """Extract hostname/IP (without port) from an HTTP Host header, preserving IPv6 brackets."""
+    raw = (host_header or "").strip()
+    if not raw:
+        return "localhost"
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[: end + 1] if end != -1 else "localhost"
+    if ":" in raw:
+        host, maybe_port = raw.rsplit(":", 1)
+        if maybe_port.isdigit() and host:
+            return host
+    return raw
+
+
+def build_hub_redirect_url(host_header: str | None, hub_port: int, hub_token: str) -> str:
+    host = parse_host_header(host_header)
+    return f"http://{host}:{hub_port}/#t={hub_token}"
+
+
+def detect_lan_ipv4() -> str:
+    """Best-effort local LAN IPv4 address for display only."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    return ""
+
+
+class HubState:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._port: int | None = None
+        self._token: str = ""
+
+    def update(self, port: int, token: str) -> bool:
+        with self._lock:
+            changed = (self._port != port) or (self._token != token)
+            self._port = port
+            self._token = token
+            return changed
+
+    def get(self) -> tuple[int | None, str]:
+        with self._lock:
+            return self._port, self._token
+
+
 QUOTA_TRACKER = QuotaTracker(QUOTA_DB_PATH)
 STEP_WATCHER = ConversationStepWatcher()
+HUB_STATE = HubState()
 
 
 def start_quota_watcher() -> None:
-    """Background watcher. Polls conversations/*.db for new user input steps (step_type=14)
-    and dispatches non-blocking pre-request quota fetches (with up to 1 retry at 2s on failure).
-    """
+    """Background watcher. Polls conversations/*.db for new user input steps (step_type=14)."""
     STEP_WATCHER.seed_existing()
 
     def _fetch_worker(row_id: int) -> None:
@@ -1221,18 +948,12 @@ def start_quota_watcher() -> None:
             QUOTA_TRACKER.mark_done(row_id)
 
     def _loop():
-        last_auth_check = 0.0
         while True:
             time.sleep(WATCHER_POLL_INTERVAL_SEC)
             try:
-                now = time.time()
                 for cid, ts, tstr in STEP_WATCHER.poll_events():
                     row_id = QUOTA_TRACKER.record_pending_turn(cid, ts, tstr)
                     threading.Thread(target=_fetch_worker, args=(row_id,), daemon=True).start()
-
-                if now - last_auth_check >= AUTH_CHECK_INTERVAL_SEC:
-                    last_auth_check = now
-                    QUOTA_TRACKER.sync_auth_state()
             except Exception:
                 pass
 
@@ -1257,11 +978,11 @@ def get_active_payload(requested_cid: str = "", force_refresh: bool = False) -> 
         if isinstance(resolved_metrics, dict)
         else None
     )
-    has_activity = bool(
-        resolved_metrics
-        and (resolved_metrics.get("latest") or resolved_metrics.get("turns"))
+    account_email = (
+        resolved_metrics.pop("_accountEmail", "")
+        if isinstance(resolved_metrics, dict)
+        else ""
     )
-    account_email = get_conversation_last_account(cid) if (cid and has_activity) else ""
 
     return {
         "conversation": conv_meta,
@@ -1279,6 +1000,14 @@ def get_active_payload(requested_cid: str = "", force_refresh: bool = False) -> 
 # ---------------------------------------------------------------------------
 
 
+_WAITING_HTML = (
+    "<!doctype html><meta charset='utf-8'><meta http-equiv='refresh' content='1'>"
+    "<title>agy-metrics</title>"
+    "<body style='background:#0f1117;color:#e6e9f0;font-family:system-ui;display:grid;"
+    "place-items:center;height:100vh;margin:0'><div>正在等待 agy --hub 啟動...</div></body>"
+).encode("utf-8")
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -1294,10 +1023,23 @@ class Handler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(body)
 
+    def _send_hub_redirect(self):
+        hub_port, hub_token = HUB_STATE.get()
+        if hub_port and hub_token:
+            target = build_hub_redirect_url(self.headers.get("Host"), hub_port, hub_token)
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+        self._send(503, "text/html; charset=utf-8", _WAITING_HTML)
+
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Connection", "close")
         self.end_headers()
@@ -1305,13 +1047,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
-        if parsed.path == "/":
-            info = {"service": "agy-metrics", "status": "ok"}
-            self._send(
-                200,
-                "application/json; charset=utf-8",
-                json.dumps(info, ensure_ascii=False).encode("utf-8"),
-            )
+        if parsed.path in ("/", "/hub"):
+            self._send_hub_redirect()
         elif parsed.path == "/api/active":
             cid = (
                 qs.get("id", [""])[0]
@@ -1327,7 +1064,7 @@ class Handler(BaseHTTPRequestHandler):
             )
         elif parsed.path == "/api/ping":
             sig = snapshot_signature()
-            token = f"{sig[0]}:{sig[1]}:{sig[2]}:{sig[4]}:{QUOTA_TRACKER.version()}"
+            token = f"{sig[0]}:{sig[1]}:{sig[2]}:{QUOTA_TRACKER.version()}"
             self._send(
                 200,
                 "application/json; charset=utf-8",
@@ -1336,76 +1073,439 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, "text/plain; charset=utf-8", b"Not Found")
 
-    def do_POST(self):
-        path = urlparse(self.path).path
-        client_ip = self.client_address[0] if self.client_address else ""
-        if path == "/api/shutdown":
-            if client_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
-                self._send(
-                    403, "application/json; charset=utf-8", b'{"error":"loopback only"}'
-                )
-                return
-            self._send(200, "application/json; charset=utf-8", b'{"ok":true}')
-            threading.Thread(target=self.server.shutdown, daemon=True).start()
-        else:
-            self._send(404, "text/plain; charset=utf-8", b"Not Found")
+
+class _HubHttpServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"
+    daemon_threads = True
 
 
-def is_agy_running() -> bool:
+# ---------------------------------------------------------------------------
+# Hub Process Launcher & Lifecycle
+# ---------------------------------------------------------------------------
+
+
+_CDE_ENV_KEYS = (
+    "CLOUD_WORKSTATIONS",
+    "GOOGLE_CLOUD_WORKSTATIONS",
+    "CLOUD_SHELL",
+    "ANTIGRAVITY_CDE",
+)
+
+
+def is_cde_mode(env: dict[str, str] | None = None) -> bool:
+    src = os.environ if env is None else env
+    return any(src.get(k) == "true" for k in _CDE_ENV_KEYS)
+
+
+def build_hub_command(exe: str, extra_args: list[str]) -> list[str]:
+    has_hub = any(a == "--hub" or a.startswith("--hub=") for a in extra_args)
+    return [exe, *extra_args] if has_hub else [exe, "--hub", *extra_args]
+
+
+def build_hub_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    env["AGY_ENABLE_HUB"] = "1"
+    return env
+
+
+def _drain_in_flight_quota(max_wait: float = 5.0) -> None:
+    deadline = time.monotonic() + max_wait
+    while QUOTA_TRACKER.has_in_flight() and time.monotonic() < deadline:
+        time.sleep(0.1)
+
+
+def _terminate_proc(proc: Any) -> None:
+    if proc is None or proc.poll() is not None:
+        return
     try:
-        if os.name == "nt":
-            return bool(_win32_list_agy_pids())
-        res = subprocess.run(
-            ["pgrep", "-x", "agy"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-        )
-        return res.returncode == 0
+        proc.terminate()
+        proc.wait(timeout=3.0)
     except Exception:
-        return True
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
 
-def watch_agy_exit(server: ThreadingHTTPServer) -> None:
-    started_at = time.time()
-    saw_agy = False
-    exited_at: float | None = None
-    max_drain = 5.0
-    while True:
-        time.sleep(1)
-        if is_agy_running():
-            saw_agy = True
-            exited_at = None
-        elif saw_agy or (time.time() - started_at > 10):
-            if exited_at is None:
-                exited_at = time.time()
-            if not QUOTA_TRACKER.has_in_flight() or (time.time() - exited_at > max_drain):
-                server.shutdown()
-                return
+class _WinConPtyProcess:
+    """Minimal zero-dependency Windows ConPTY wrapper so `agy --hub` sees a TTY and prints its banner."""
+
+    _PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
+    _EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+    _CREATE_UNICODE_ENVIRONMENT = 0x00000400
+    _STARTF_USESTDHANDLES = 0x00000100
+    _STILL_ACTIVE = 259
+
+    def __init__(self, cmd: list[str], env: dict[str, str]):
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._k32 = k32
+        self._closed = False
+
+        class COORD(ctypes.Structure):
+            _fields_ = [("X", wt.SHORT), ("Y", wt.SHORT)]
+
+        class STARTUPINFOEXW(ctypes.Structure):
+            _fields_ = [
+                ("cb", wt.DWORD), ("lpReserved", wt.LPWSTR), ("lpDesktop", wt.LPWSTR),
+                ("lpTitle", wt.LPWSTR), ("dwX", wt.DWORD), ("dwY", wt.DWORD),
+                ("dwXSize", wt.DWORD), ("dwYSize", wt.DWORD), ("dwXCountChars", wt.DWORD),
+                ("dwYCountChars", wt.DWORD), ("dwFillAttribute", wt.DWORD), ("dwFlags", wt.DWORD),
+                ("wShowWindow", wt.WORD), ("cbReserved2", wt.WORD), ("lpReserved2", ctypes.c_void_p),
+                ("hStdInput", wt.HANDLE), ("hStdOutput", wt.HANDLE), ("hStdError", wt.HANDLE),
+                ("lpAttributeList", ctypes.c_void_p),
+            ]
+
+        class PROCESS_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("hProcess", wt.HANDLE), ("hThread", wt.HANDLE),
+                ("dwProcessId", wt.DWORD), ("dwThreadId", wt.DWORD),
+            ]
+
+        # Explicit 64-bit-safe signatures for Win32 ConPTY & process APIs
+        k32.CreatePipe.argtypes = [
+            ctypes.POINTER(wt.HANDLE), ctypes.POINTER(wt.HANDLE), ctypes.c_void_p, wt.DWORD,
+        ]
+        k32.CreatePipe.restype = wt.BOOL
+        k32.CreatePseudoConsole.argtypes = [
+            COORD, wt.HANDLE, wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE),
+        ]
+        k32.CreatePseudoConsole.restype = ctypes.c_long
+        k32.ClosePseudoConsole.argtypes = [wt.HANDLE]
+        k32.ClosePseudoConsole.restype = None
+        k32.InitializeProcThreadAttributeList.argtypes = [
+            ctypes.c_void_p, wt.DWORD, wt.DWORD, ctypes.POINTER(ctypes.c_size_t),
+        ]
+        k32.InitializeProcThreadAttributeList.restype = wt.BOOL
+        k32.UpdateProcThreadAttribute.argtypes = [
+            ctypes.c_void_p, wt.DWORD, ctypes.c_size_t, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        k32.UpdateProcThreadAttribute.restype = wt.BOOL
+        k32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+        k32.DeleteProcThreadAttributeList.restype = None
+        k32.CreateProcessW.argtypes = [
+            wt.LPCWSTR, wt.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wt.BOOL,
+            wt.DWORD, ctypes.c_void_p, wt.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        k32.CreateProcessW.restype = wt.BOOL
+        k32.PeekNamedPipe.argtypes = [
+            wt.HANDLE, ctypes.c_void_p, wt.DWORD, ctypes.c_void_p,
+            ctypes.POINTER(wt.DWORD), ctypes.c_void_p,
+        ]
+        k32.PeekNamedPipe.restype = wt.BOOL
+        k32.ReadFile.argtypes = [
+            wt.HANDLE, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p,
+        ]
+        k32.ReadFile.restype = wt.BOOL
+        k32.WriteFile.argtypes = [
+            wt.HANDLE, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p,
+        ]
+        k32.WriteFile.restype = wt.BOOL
+        k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+        k32.GetExitCodeProcess.restype = wt.BOOL
+        k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+        k32.TerminateProcess.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+
+        in_r, in_w = wt.HANDLE(), wt.HANDLE()
+        out_r, out_w = wt.HANDLE(), wt.HANDLE()
+        if not k32.CreatePipe(ctypes.byref(in_r), ctypes.byref(in_w), None, 0):
+            raise OSError(f"CreatePipe(in) failed: {ctypes.get_last_error()}")
+        if not k32.CreatePipe(ctypes.byref(out_r), ctypes.byref(out_w), None, 0):
+            k32.CloseHandle(in_r)
+            k32.CloseHandle(in_w)
+            raise OSError(f"CreatePipe(out) failed: {ctypes.get_last_error()}")
+
+        hpc = wt.HANDLE()
+        hr = k32.CreatePseudoConsole(COORD(120, 30), in_r, out_w, 0, ctypes.byref(hpc))
+        k32.CloseHandle(in_r)
+        k32.CloseHandle(out_w)
+        if hr != 0:
+            k32.CloseHandle(in_w)
+            k32.CloseHandle(out_r)
+            raise OSError(f"CreatePseudoConsole failed: HRESULT={hr}")
+
+        attr_size = ctypes.c_size_t(0)
+        k32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+        attr_buf = ctypes.create_string_buffer(attr_size.value)
+        if not k32.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(attr_size)):
+            k32.ClosePseudoConsole(hpc)
+            k32.CloseHandle(in_w)
+            k32.CloseHandle(out_r)
+            raise OSError(f"InitializeProcThreadAttributeList failed: {ctypes.get_last_error()}")
+
+        if not k32.UpdateProcThreadAttribute(
+            attr_buf, 0, self._PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+            hpc, ctypes.sizeof(wt.HANDLE), None, None,
+        ):
+            k32.DeleteProcThreadAttributeList(attr_buf)
+            k32.ClosePseudoConsole(hpc)
+            k32.CloseHandle(in_w)
+            k32.CloseHandle(out_r)
+            raise OSError(f"UpdateProcThreadAttribute failed: {ctypes.get_last_error()}")
+
+        si = STARTUPINFOEXW()
+        si.cb = ctypes.sizeof(STARTUPINFOEXW)
+        si.dwFlags = self._STARTF_USESTDHANDLES
+        si.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
+        pi = PROCESS_INFORMATION()
+
+        cmd_line = subprocess.list2cmdline(cmd)
+        env_block = "\0".join(f"{k}={v}" for k, v in env.items()) + "\0\0"
+        env_buf = ctypes.create_unicode_buffer(env_block)
+        ok = k32.CreateProcessW(
+            None,
+            ctypes.create_unicode_buffer(cmd_line),
+            None,
+            None,
+            False,
+            self._EXTENDED_STARTUPINFO_PRESENT | self._CREATE_UNICODE_ENVIRONMENT,
+            env_buf,
+            None,
+            ctypes.byref(si),
+            ctypes.byref(pi),
+        )
+        k32.DeleteProcThreadAttributeList(attr_buf)
+        if not ok:
+            err = ctypes.get_last_error()
+            k32.ClosePseudoConsole(hpc)
+            k32.CloseHandle(in_w)
+            k32.CloseHandle(out_r)
+            raise OSError(f"CreateProcessW failed: {err}")
+
+        k32.CloseHandle(pi.hThread)
+        self._hpc = hpc
+        self._in_w = in_w
+        self._out_r = out_r
+        self._hproc = pi.hProcess
+        self.pid = pi.dwProcessId
+
+    def iter_lines(self):
+        buf = ctypes.create_string_buffer(4096)
+        nread = wt.DWORD()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        pending = ""
+        while True:
+            avail = wt.DWORD()
+            has_data = self._k32.PeekNamedPipe(
+                self._out_r, None, 0, None, ctypes.byref(avail), None
+            )
+            if has_data and avail.value > 0:
+                to_read = min(4096, avail.value)
+                if self._k32.ReadFile(self._out_r, buf, to_read, ctypes.byref(nread), None) and nread.value > 0:
+                    chunk = decoder.decode(buf.raw[: nread.value])
+                    chunk = chunk.replace("\r\n", "\n").replace("\r", "\n")
+                    pending += chunk
+                    while "\n" in pending:
+                        line, pending = pending.split("\n", 1)
+                        yield _ANSI_RE.sub("", line) + "\n"
+                    continue
+            if self.poll() is not None:
+                tail = decoder.decode(b"", final=True)
+                if tail:
+                    pending += tail.replace("\r\n", "\n").replace("\r", "\n")
+                if pending:
+                    yield _ANSI_RE.sub("", pending) + "\n"
+                break
+            time.sleep(0.05)
+
+    def poll(self) -> int | None:
+        if self._closed:
+            return 0
+        code = wt.DWORD()
+        if not self._k32.GetExitCodeProcess(self._hproc, ctypes.byref(code)):
+            return 0
+        return None if code.value == self._STILL_ACTIVE else int(code.value)
+
+    def wait(self, timeout: float | None = None) -> int:
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        while True:
+            rc = self.poll()
+            if rc is not None:
+                return rc
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired("agy --hub", timeout)
+            time.sleep(0.1)
+
+    def terminate(self) -> None:
+        if self._closed:
+            return
+        # Send Ctrl-C through ConPTY first for graceful shutdown
+        written = wt.DWORD()
+        try:
+            self._k32.WriteFile(self._in_w, b"\x03", 1, ctypes.byref(written), None)
+        except Exception:
+            pass
+
+    def kill(self) -> None:
+        if self._closed:
+            return
+        try:
+            self._k32.TerminateProcess(self._hproc, 1)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for fn, handle in (
+            (self._k32.ClosePseudoConsole, self._hpc),
+            (self._k32.CloseHandle, self._in_w),
+            (self._k32.CloseHandle, self._out_r),
+            (self._k32.CloseHandle, self._hproc),
+        ):
+            try:
+                fn(handle)
+            except Exception:
+                pass
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument(
-        "--lan", action="store_true", help="Bind to 0.0.0.0 for LAN access"
-    )
-    parser.add_argument("--port", type=int, default=47891)
-    parser.add_argument(
-        "--no-watch-exit",
-        action="store_true",
-        help="Do not exit when agy stops running",
-    )
-    args = parser.parse_args()
-    host = "0.0.0.0" if args.lan else args.host
+class _PosixPtyProcess:
+    """POSIX PTY wrapper using Python stdlib `pty`."""
+
+    def __init__(self, cmd: list[str], env: dict[str, str]):
+        import pty
+
+        master_fd, slave_fd = pty.openpty()
+        self._master_fd = master_fd
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                close_fds=True,
+            )
+        finally:
+            os.close(slave_fd)
+
+    def iter_lines(self):
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        pending = ""
+        while True:
+            try:
+                data = os.read(self._master_fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            chunk = decoder.decode(data).replace("\r\n", "\n").replace("\r", "\n")
+            pending += chunk
+            while "\n" in pending:
+                line, pending = pending.split("\n", 1)
+                yield _ANSI_RE.sub("", line) + "\n"
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            pending += tail.replace("\r\n", "\n").replace("\r", "\n")
+        if pending:
+            yield _ANSI_RE.sub("", pending) + "\n"
+
+    def poll(self) -> int | None:
+        return self._proc.poll()
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self._proc.wait(timeout=timeout)
+
+    def terminate(self) -> None:
+        self._proc.terminate()
+
+    def kill(self) -> None:
+        self._proc.kill()
+
+    def close(self) -> None:
+        try:
+            os.close(self._master_fd)
+        except OSError:
+            pass
+
+
+def _spawn_hub_tty(cmd: list[str], env: dict[str, str]):
+    if os.name == "nt":
+        return _WinConPtyProcess(cmd, env)
+    return _PosixPtyProcess(cmd, env)
+
+
+def main(argv: list[str] | None = None) -> int:
+    extra_args = list(sys.argv[1:] if argv is None else argv)
+
+    lan_mode = is_cde_mode()
+    host = "0.0.0.0" if lan_mode else "127.0.0.1"
+
+    exe = find_agy_executable()
+    if not exe:
+        print(
+            "[agy-metrics] Error: agy executable not found in PATH or default install locations.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+
+    try:
+        server = _HubHttpServer((host, DEFAULT_PORT), Handler)
+    except OSError as e:
+        print(
+            f"[agy-metrics] Error: cannot bind http://{host}:{DEFAULT_PORT} ({e}). "
+            "Is another agy-metrics server already running?",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+
     start_quota_watcher()
-    server = ThreadingHTTPServer((host, args.port), Handler)
-    server.daemon_threads = True
-    if not args.no_watch_exit:
-        threading.Thread(target=watch_agy_exit, args=(server,), daemon=True).start()
-    print(f"[agy-metrics] listening on http://{host}:{args.port}", flush=True)
-    server.serve_forever()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    fixed_local_url = f"http://localhost:{DEFAULT_PORT}/hub"
+    lan_ip = detect_lan_ipv4() if lan_mode else ""
+
+    cmd = build_hub_command(exe, extra_args)
+    env = build_hub_env()
+    proc = _spawn_hub_tty(cmd, env)
+
+    def _on_signal(_signum, _frame):
+        _terminate_proc(proc)
+
+    for sig_name in ("SIGTERM",):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_signal)
+            except Exception:
+                pass
+
+    def _pump_output() -> None:
+        for line in proc.iter_lines():
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            endpoint = extract_hub_endpoint(line)
+            if endpoint is not None:
+                hub_port, hub_token = endpoint
+                if HUB_STATE.update(hub_port, hub_token):
+                    print(f"  ➜  Fixed URL (local):     {fixed_local_url}", flush=True)
+                    if lan_ip:
+                        print(f"  ➜  Fixed URL (LAN):       http://{lan_ip}:{DEFAULT_PORT}/hub", flush=True)
+
+    pump_thread = threading.Thread(target=_pump_output, daemon=True)
+    pump_thread.start()
+
+    rc = 0
+    try:
+        rc = proc.wait()
+        pump_thread.join(timeout=1.0)
+    except KeyboardInterrupt:
+        _terminate_proc(proc)
+        pump_thread.join(timeout=1.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.close()
+        _drain_in_flight_quota()
+        server.shutdown()
+        server.server_close()
+    return rc
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -1,47 +1,56 @@
 # agy-metrics
 
-零外部依賴（僅使用 Python 3 標準函式庫）的 Antigravity CLI (`agy`) 與 Remote Control 本地遙測後端 + 油猴內嵌監控插件。
+零外部依賴（僅使用 Python 3 標準函式庫）的 Antigravity Hub (`agy --hub`) 單檔啟動器、固定網址跳轉服務、本地遙測與額度後端 + 油猴內嵌監控插件。
+
+> 原先針對雲端 Remote Control 設計的舊版已封存至 [`archive/agy/agy-metrics-remote/`](../../archive/agy/agy-metrics-remote/)。
 
 ## 功能特色
 
-- **自動啟停**：透過 VS Code 快捷鍵或手動執行 `ensure_server.py` 拉起背景後端服務（`http://127.0.0.1:47891`）；當所有 `agy.exe` 行程結束後約 1 秒優雅關閉（若當下正好有請求前額度正在查詢／重試中，則會待其完成後立即關閉，並設有 5 秒防卡死保護上限）。不採用 `SessionStart` Hook，是因為它必須在**新對話中發送訊息**才會觸發，僅啟動 `agy` 或在舊對話中發送訊息皆不會觸發。
-- **Remote Control 內嵌上下文監控（油猴腳本）**：內建 `agy-metrics-overlay.user.js`，直接嵌在 `antigravity.google.com` 對話框模型選擇器右側，以空心圓環呈現上下文比例；點擊展開 2×2 完整統計（模型名稱、上下文 `X / Y`、帳號、快取命中率；其中「帳號」直接唯讀 `agy` 原生 `log/cli-*.log` 對應最新一次請求的帳號，零額外儲存）與單一可滾動輪次明細表（欄位依序為 `執行時間`、`請求數`、`耗時`、`TPS`、`輸入 (已快取)`、`輸出`、`請求前額度`／`請求前額度 (5h)`，附固定底端加總列）。
-- **請求前額度追蹤**：透過即時監看 `conversations/*.db`（含 `-wal`）的新增使用者輸入步驟（`step_type = 14`，並以 `seek(0, 2)` 繞過 Windows NTFS `stat()` 快取），在使用者送出請求當下即建立進行中輪次列（立即顯示 `執行時間` 與 `請求數 = 1`，若已有歷史輪次則對齊最近一次模型，全新對話首輪未寫入實際模型前暫顯示 `—`），並立刻呼叫官方 Google CloudCode PA `fetchAvailableModels`（`{"project": "aicode-consumers"}`）取得當下 `gemini` 與 `3p` 家族的剩餘額度快照（若有可用 `3p` 模型則表頭顯示 `請求前額度 (5h)`，否則顯示 `請求前額度`）；成功即停止不再重試，失敗才最多重試 1 次（間隔 `2s`）；待 `gen_metadata` 寫入該輪結果後自動將快照與實際模型對齊合併。底端加總列不顯示請求前額度；遇到 Token 過期（HTTP 401）時自動於背景執行 `agy models` 透過 `refresh_token` 無感換發新 Token 並重試。
-- **跨裝置區網／手機支援**：油猴腳本自動偵測 `127.0.0.1`，若未連線（例如手機瀏覽器）會自動顯示主機 IP 輸入框並儲存於油猴空間；對話框底部工具列支援橫向滑動，面板高度自動貼合標題欄不遮擋。
+- **單檔一鍵啟動 `agy --hub` + 固定入口跳轉**：
+  - 執行 `server.py` 即自動設定 `AGY_ENABLE_HUB=1` 並以內建 TTY（Windows ConPTY / POSIX PTY）啟動原生 `agy --hub`，同步在 `http://127.0.0.1:4789` 提供本地遙測與固定跳轉服務；按下 `Ctrl-C` 同時優雅關閉兩端。
+  - 每次啟動時自動從 `agy --hub` 輸出擷取最新的隨機 `#t=<token>` 與實際埠號；瀏覽器只需固定開啟 **`http://localhost:4789/hub`**（或直接開 `http://localhost:4789/`），即自動 `302` 跳轉至 `http://<同Host>:<hubPort>/#t=<token>`。
+  - 若啟動前已設定原生區網環境變數 `$env:ANTIGRAVITY_CDE = "true"`（或 `CLOUD_WORKSTATIONS` / `GOOGLE_CLOUD_WORKSTATIONS` / `CLOUD_SHELL` 為 `true`），後端會自動同步綁定到 `0.0.0.0:4789` 並印出區網固定網址，手機只需固定書籤 `http://<電腦區網IP>:4789/hub` 即可直達最新 token。
+  - **零自訂參數**：不攔截任何 CLI 旗標，傳給 `server.py` 的所有參數皆 100% 原樣透傳給原生 `agy --hub`（例如 `--hub-port 5500`；若變更預設 `4400` 埠，需在 Tampermonkey 腳本補上對應埠的 `@match`）。
+- **Hub 內嵌快取命中率指示器與明細面板（油猴腳本）**：
+  - 內建 `agy-metrics-overlay.user.js`（`@grant none`，零跨域權限彈窗），直接嵌在 Hub 對話框模型選擇器右側，以快取層疊圖示與百分比顯示**快取命中率**（上下文用量由 Hub 原生指示器負責）。
+  - 自動依目前頁面的 `location.hostname` 對應同主機 `4789` 埠，電腦與區網手機皆免手動輸入 IP。
+  - 點擊展開面板：上方單排左右顯示「模型名稱」與「帳號」（手機窄螢幕自動換兩行），下方為可滾動輪次明細表（`執行時間`、`請求數`、`耗時`、`TPS`、`輸入 (已快取)`、`輸出`、`請求前額度`／`請求前額度 (5h)`，附底端加總列）。
+- **本地 RPC 額度與帳號追蹤**：
+  - 即時監看 `conversations/*.db`（含 `-wal`）新增使用者輸入步驟（`step_type = 14`），在送出請求當下直接讀取 `~\.gemini\antigravity-cli\daemon\hub_<port>.json` 呼叫本地 Language Server 的 `GetUserStatus` RPC，一次取得 `gemini` 與 `3p` 家族的剩餘額度快照與當前登入帳號 Email，並寫入 `~\.gemini\antigravity-cli\plugin_data\agy-metrics\agy_metrics_quota.db`。
 
 ## 安裝與使用
 
 ```powershell
-# 從 GitHub 倉庫安裝
+# 從 GitHub 倉庫安裝插件
 agy plugin install https://github.com/Artin0123/harness-setup/tree/master/agy/agy-metrics
 ```
 
-啟動 `agy` 後：
-- **安裝油猴腳本**：開啟 [GitHub Raw 油猴腳本](https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js) 直接安裝到 Tampermonkey（內建 `@updateURL` / `@downloadURL`，後續可一鍵檢查更新），之後開啟 Remote Control 頁面即可自動連線顯示。
-- **區網／手機連線**：啟動指令加上 `--lan` 改綁 `0.0.0.0:47891`（`POST /api/shutdown` 僅限本機 loopback 呼叫以確保安全）。
+- **安裝油猴腳本**：開啟 [GitHub Raw 油猴腳本](https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js) 安裝到 Tampermonkey（內建 `@updateURL` / `@downloadURL`）。
+- **啟動方式**：
+  ```powershell
+  # 本機啟動
+  python "$env:USERPROFILE\.gemini\config\plugins\agy-metrics\server.py"
 
-### 選配：VS Code 快捷鍵一鍵啟動（自動接續最新有效專案對話 + 就緒後直達網頁 + `--lan`）
+  # 開啟區網／手機連線（與原生 agy --hub 相同）
+  $env:ANTIGRAVITY_CDE = "true"; python "$env:USERPROFILE\.gemini\config\plugins\agy-metrics\server.py"
+  ```
 
-先透過一行指令同步 `latest_cid.py` 到 `~\.gemini\config\scripts\latest_cid.py`（`latest_cid.py` 與 `ensure_server.py` 皆優先挑選所屬 `~\.gemini\config\projects\<project_id>.json` 存在的最新頂層對話，自動跳過 `outside-of-project` 與已刪專案以確保兩端同步且不跳 `Invalid Project`；若皆無有效專案則統一退回最新一筆頂層對話。純 CLI 亦可單獨執行 `agy -r (python "$env:USERPROFILE\.gemini\config\scripts\latest_cid.py")` 用於 `/compact` 等操作）：
+### 選配：VS Code 快捷鍵一鍵啟動
 
-```powershell
-irm https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/sync-setup.ps1 | iex
-```
-
-再於 VS Code `keybindings.json` 加入：
+僅啟動服務（搭配瀏覽器固定書籤 `http://localhost:4789/hub`）：
 
 ```json
 "args": {
-  "text": "python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\ensure_server.py\" --lan --open-remote; $cid = python \"$env:USERPROFILE\\.gemini\\config\\scripts\\latest_cid.py\"; if ($cid) { agy -r $cid --remote-control } else { agy --remote-control }\r"
+  "text": "$env:ANTIGRAVITY_CDE = 'true'; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
 }
 ```
 
-（若資料庫完全沒有任何對話，`--open-remote` 會自動退回 `fixed` 模式開啟固定入口頁；若原本就只需固定入口也可直接傳 `--open-remote fixed`。腳本會優先從剛啟動的 `cli-*.log` 擷取實際登入帳號 Email 並帶入 `authuser=<email>`，找不到時再依 `ChainedAuth` 順序退回讀取本機憑證；`agy_metrics_quota.db` 與 `ensure_server.log` 皆統一存放在 `~\.gemini\antigravity-cli\plugin_data\agy-metrics\`。）
+啟動並自動開啟本機瀏覽器（背景以 `TcpClient` 輪詢 `127.0.0.1:4789` 就緒後立即開啟，若 Hub 仍在啟動中等待頁會每秒自動重整直到跳轉）：
 
-### 手動優雅關閉背景服務
-
-```powershell
-irm -Method Post http://127.0.0.1:47891/api/shutdown
+```json
+"args": {
+  "text": "$env:ANTIGRAVITY_CDE = 'true'; Start-Job { $dl = (Get-Date).AddSeconds(30); while ((Get-Date) -lt $dl) { try { ([Net.Sockets.TcpClient]::new('127.0.0.1', 4789)).Close(); Start-Process http://localhost:4789/hub; break } catch { Start-Sleep -Milliseconds 100 } } } | Out-Null; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
+}
 ```
 
 ### 執行單元測試

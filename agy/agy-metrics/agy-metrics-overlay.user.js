@@ -1,51 +1,24 @@
 // ==UserScript==
-// @name         agy-metrics Remote Control 內嵌上下文監控
+// @name         agy-metrics Hub 內嵌遙測監控
 // @namespace    https://github.com/Artin0123/harness-setup
-// @version      2.5.2
-// @description  在 antigravity.google.com 對話框模型選擇器右側內嵌上下文進度環按鈕，即時顯示對話統計與請求前額度，支援手機橫向滑動與區網主機連線（支援跨網域 iframe 與 Google Trusted Types）。
+// @version      3.0.0
+// @description  在 Antigravity Hub 對話框模型選擇器右側內嵌快取命中率指示器，點擊展開模型、帳號、輪次統計與請求前額度，自動對應同主機 4789 後端（支援區網與手機）。
 // @updateURL    https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @downloadURL  https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
-// @match        https://antigravity.google.com/*
-// @match        https://antigravity.static.usercontent.goog/*
-// @grant        GM_xmlhttpRequest
-// @grant        GM_getValue
-// @grant        GM_setValue
-// @connect      127.0.0.1
-// @connect      localhost
-// @connect      *
+// @match        http://localhost:4400/*
+// @match        http://127.0.0.1:4400/*
+// @match        http://[::1]:4400/*
+// @match        http://192.168.*:4400/*
+// @match        http://10.*:4400/*
+// @match        http://172.*:4400/*
+// @grant        none
 // @run-at       document-idle
 // ==/UserScript==
 
 (() => {
   'use strict';
 
-  const TOP_ORIGIN = 'https://antigravity.google.com';
-  const IFRAME_ORIGIN = 'https://antigravity.static.usercontent.goog';
-
-  // =========================================================================
-  // ROLE 1: Top-level shell (antigravity.google.com)
-  // Forwards clicks on the outer Google header bar so the iframe panel closes.
-  // =========================================================================
-  if (location.hostname === 'antigravity.google.com') {
-    if (window.__agyMetricsBridgeInstalled) return;
-    window.__agyMetricsBridgeInstalled = true;
-
-    document.addEventListener('pointerdown', () => {
-      for (const f of document.querySelectorAll('iframe')) {
-        if (typeof f.src === 'string' && f.src.startsWith(IFRAME_ORIGIN)) {
-          try { f.contentWindow?.postMessage({ type: 'agy-metrics:outside-click' }, IFRAME_ORIGIN); } catch { }
-        }
-      }
-    }, true);
-    return;
-  }
-
-  // =========================================================================
-  // ROLE 2: Remote Control UI iframe (antigravity.static.usercontent.goog)
-  // =========================================================================
-  const DEFAULT_PORT = 47891;
-  const LOCAL_BASE = `http://127.0.0.1:${DEFAULT_PORT}`;
-  const HOST_STORE_KEY = 'agy_metrics_custom_host';
+  const METRICS_PORT = 4789;
   const PING_INTERVAL_MS = 1000;
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const MODEL_BTN_SEL = '[data-testid="model-selector-trigger"]';
@@ -56,33 +29,19 @@
 
   if (document.getElementById(HOST_ID)) return;
 
-  // Pure Tampermonkey storage
-  const storeGet = (key, fallback = '') => {
-    try { return String(GM_getValue(key, fallback) ?? fallback); } catch { return fallback; }
+  const formatHostForUrl = (hostname) => {
+    const h = String(hostname || 'localhost').trim();
+    if (h.includes(':') && !h.startsWith('[')) return `[${h}]`;
+    return h;
   };
-  const storeSet = (key, val) => {
-    try { GM_setValue(key, val); } catch { }
-  };
-
-  const normalizeHostToBase = (raw) => {
-    let s = String(raw || '').trim().replace(/\/+$/, '');
-    if (!s) return '';
-    if (!/^https?:\/\//i.test(s)) s = 'http://' + s;
-    try {
-      const u = new URL(s);
-      if (!u.port) u.port = String(DEFAULT_PORT);
-      return u.origin;
-    } catch {
-      return '';
-    }
-  };
+  const API_BASE = `http://${formatHostForUrl(location.hostname)}:${METRICS_PORT}`;
 
   const extractConvId = () => {
     const m = location.pathname.match(CONV_PATH_RE);
     return m ? m[1].toLowerCase() : '';
   };
 
-  // Pure DOM helper — zero innerHTML so Google Trusted Types CSP never blocks it
+  // Pure DOM helper — zero innerHTML
   const h = (tag, props = null, ...children) => {
     const el = document.createElement(tag);
     if (props) {
@@ -185,10 +144,6 @@
     }
     .panel.open { display: flex; }
 
-    .ok { color: #3ddc97; }
-    .warn { color: #f5b942; }
-    .bad { color: #ff6b6b; }
-
     .summary-wrap {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -199,10 +154,7 @@
       background: #171a23;
       border: 1px solid #262b38;
       border-radius: 10px;
-      padding: 11px 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
+      padding: 10px 14px;
       min-width: 0;
     }
     @media (max-width: 600px) {
@@ -213,7 +165,7 @@
         background: #171a23;
         border: 1px solid #262b38;
         border-radius: 10px;
-        padding: 11px 14px;
+        padding: 10px 14px;
       }
       .sub-card { display: contents; }
     }
@@ -251,100 +203,72 @@
     }
     .table-head {
       flex-shrink: 0;
-      overflow-y: hidden;
-      scrollbar-gutter: stable;
-      background: #1c202b;
-      border-bottom: 1px solid #262b38;
+      background: #1c202c;
+      border-bottom: 1px solid #2a3040;
     }
     .table-body {
       flex: 1;
-      min-height: 48px;
+      min-height: 0;
       overflow-y: auto;
-      scrollbar-gutter: stable;
     }
     .table-foot {
       flex-shrink: 0;
-      overflow-y: hidden;
-      scrollbar-gutter: stable;
-      background: #1a1f2b;
+      background: #1a1e2a;
       border-top: 1px solid #2f3649;
     }
+
     table {
       width: 100%;
       border-collapse: collapse;
       table-layout: fixed;
-      font-size: 14px;
-      font-variant-numeric: tabular-nums;
+      font-size: 13px;
     }
+    col:nth-child(1) { width: 15%; }
+    col:nth-child(2) { width: 9%; }
+    col:nth-child(3) { width: 12%; }
+    col:nth-child(4) { width: 11%; }
+    col:nth-child(5) { width: 22%; }
+    col:nth-child(6) { width: 13%; }
+    col:nth-child(7) { width: 18%; }
+
     th, td {
-      padding: 9px 11px;
-      text-align: left;
+      padding: 8px 6px;
+      text-align: center;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    th { color: #b6bfd3; font-weight: 600; }
-    .table-body td { border-bottom: 1px solid #232836; color: #e6e9f0; }
-    .table-body tbody tr:last-child td { border-bottom: none; }
-    .table-foot td { font-weight: 700; color: #f1f5f9; }
-
-    col:nth-child(1) { width: 14%; }
-    col:nth-child(2) { width: 9%; }
-    col:nth-child(3) { width: 12%; }
-    col:nth-child(4) { width: 9%; }
-    col:nth-child(5) { width: 20%; }
-    col:nth-child(6) { width: 12%; }
-    col:nth-child(7) { width: 24%; }
-
-    .host-box {
-      background: #171a23;
-      border: 1px solid #262b38;
-      border-radius: 10px;
-      padding: 14px 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
+    th {
+      color: #c2cadb;
+      font-weight: 600;
+      font-size: 12.5px;
     }
-    .host-title { font-size: 15px; font-weight: 600; color: #e6e9f0; }
-    .host-form { display: flex; align-items: center; gap: 8px; }
-    .host-input {
-      flex: 1;
-      min-width: 0;
-      padding: 8px 12px;
-      border-radius: 8px;
-      border: 1px solid #2e3547;
-      background: #0f1117;
+    .table-body td {
       color: #e6e9f0;
-      font-size: 14px;
-      outline: none;
+      border-bottom: 1px solid #222736;
     }
-    .host-input:focus { border-color: #6aa9ff; }
-    .host-submit {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 38px;
-      height: 38px;
-      flex-shrink: 0;
-      border-radius: 8px;
-      border: 1px solid #2e3547;
-      background: #1f293d;
-      color: #e6e9f0;
-      font-size: 16px;
-      cursor: pointer;
+    .table-body tr:last-child td { border-bottom: none; }
+    .table-body tr:hover td { background: rgba(255, 255, 255, 0.03); }
+    .table-foot td {
+      color: #ffffff;
+      font-weight: 700;
     }
-    .host-submit:hover { border-color: #6aa9ff; background: #263552; color: #ffffff; }
-    .host-submit:disabled { opacity: 0.5; cursor: wait; }
-    .host-msg { font-size: 14px; color: #fca5a5; }
 
     .err-banner {
-      background: rgba(255, 107, 107, 0.14);
-      border: 1px solid rgba(255, 107, 107, 0.4);
-      color: #fecaca;
+      background: rgba(255, 107, 107, 0.12);
+      border: 1px solid rgba(255, 107, 107, 0.35);
+      color: #ff9e9e;
+      padding: 8px 12px;
       border-radius: 8px;
-      padding: 10px 12px;
-      font-size: 14px;
+      font-size: 13px;
       flex-shrink: 0;
+    }
+
+    .status-box {
+      padding: 10px 6px;
+      color: #c2cadb;
+      font-size: 13.5px;
+      text-align: center;
     }
   `;
   shadow.appendChild(style);
@@ -352,98 +276,86 @@
   const panelEl = h('div', { className: 'panel' });
   shadow.appendChild(panelEl);
 
-  // Inline trigger button matching native [data-testid="model-selector-trigger"]
-  const RING_R = 5.8;
-  const RING_CIRC = 2 * Math.PI * RING_R;
-  const ringTrack = svgEl('circle', {
-    cx: 8, cy: 8, r: RING_R,
-    fill: 'none', stroke: 'currentColor', 'stroke-opacity': 0.28, 'stroke-width': 2,
-  });
-  const ringArc = svgEl('circle', {
-    cx: 8, cy: 8, r: RING_R,
-    fill: 'none', stroke: '#64748b', 'stroke-width': 2,
+  // Cache hit rate icon (layered cache motif)
+  const iconSvg = svgEl('svg', {
+    width: '14',
+    height: '14',
+    viewBox: '0 0 16 16',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.6',
     'stroke-linecap': 'round',
-    'stroke-dasharray': RING_CIRC.toFixed(2),
-    'stroke-dashoffset': RING_CIRC.toFixed(2),
+    'stroke-linejoin': 'round',
+    style: 'flex-shrink:0;display:block;',
   });
-  const ringSvg = svgEl('svg', {
-    viewBox: '0 0 16 16', width: 14, height: 14, 'aria-hidden': 'true',
-    style: 'display:block;flex-shrink:0;transform:rotate(-90deg);',
-  });
-  ringSvg.appendChild(ringTrack);
-  ringSvg.appendChild(ringArc);
+  // Layered cache stack (top diamond + two bottom chevrons)
+  iconSvg.appendChild(svgEl('polygon', { points: '8,2 14,5.2 8,8.4 2,5.2' }));
+  iconSvg.appendChild(svgEl('polyline', { points: '2,8.4 8,11.6 14,8.4' }));
+  iconSvg.appendChild(svgEl('polyline', { points: '2,11.4 8,14.6 14,11.4' }));
 
-  const inlineLabelEl = h('span', { className: 'whitespace-nowrap', style: 'font-variant-numeric:tabular-nums;' }, '0.0%');
+  const inlineLabelEl = h('span', {
+    style: 'font-variant-numeric:tabular-nums;font-size:12px;font-weight:500;line-height:1;white-space:nowrap;',
+  }, '連線中');
+
   const triggerBtn = h('button', {
     id: TRIGGER_ID,
     type: 'button',
-    'data-no-drag': '',
-    'aria-label': '上下文使用狀態與對話遙測',
-    className: 'flex cursor-pointer items-center h-7 gap-1 rounded-full px-2 text-sm text-secondary-foreground select-none outline-none bg-transparent border-0 hover:bg-secondary transition-colors shrink-0',
-  }, ringSvg, inlineLabelEl);
+    title: '快取命中率（點擊展開對話遙測明細）',
+    className: 'no-focus-agent-input inline-flex items-center justify-center rounded-md text-xs text-muted-foreground hover:text-foreground hover:bg-secondary/60 transition-colors cursor-pointer',
+    style: 'display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 8px;border:none;background:transparent;flex-shrink:0;user-select:none;',
+  }, iconSvg, inlineLabelEl);
 
-  // Connection & UI state
-  let activeBase = '';
-  let needsHostInput = false;
-  let hostInputDraft = storeGet(HOST_STORE_KEY, '');
-  let hostFeedback = '';
-  let hostTesting = false;
-  let autoConnecting = false;
-  let lastHostPromptKey = '';
-  let pollGen = 0;
-  let pingTimer = null;
-  let lastSigToken = '';
-
+  // State
   let isOpen = false;
-  let lastPathname = location.pathname;
-  let currentConvId = extractConvId();
   let lastData = null;
   let lastRenderKey = '';
+  let lastSigToken = '';
+  let isOffline = false;
+  let offlineReason = '';
+  let pingTimer = null;
+  let pollGen = 0;
   let fetchGen = 0;
+  let currentConvId = extractConvId();
+  let lastPathname = location.pathname;
   let observedComposer = null;
 
-  const emptyActiveData = (cid = '', quota = null) => ({
+  const emptyActiveData = (cid, quota = null) => ({
     conversation: cid ? { id: cid } : null,
-    metrics: null,
+    metrics: cid ? { id: cid, latest: null, totals: null, turns: [] } : null,
     accountEmail: '',
-    quota: quota || { error: null, has3pQuota: false },
+    quota: {
+      error: quota?.error ?? null,
+      has3pQuota: Boolean(quota?.has3pQuota),
+    },
   });
 
-  const normalizeActiveData = (data) => {
-    if (!currentConvId) return emptyActiveData('', data?.quota);
-    const respCid = (data?.conversation?.id || '').toLowerCase();
-    if (respCid !== currentConvId) return emptyActiveData(currentConvId, data?.quota);
-    return data;
-  };
-
-  const pctClass = (pct) => (pct >= 80 ? 'bad' : pct >= 60 ? 'warn' : 'ok');
-  const ctxColor = (pct) => (pct >= 80 ? '#ff6b6b' : pct >= 60 ? '#f5b942' : '#3ddc97');
-
-  const setRing = (pct, color) => {
-    const clamped = Math.min(100, Math.max(0, Number(pct) || 0));
-    ringArc.setAttribute('stroke', color);
-    ringArc.setAttribute('stroke-dashoffset', (RING_CIRC * (1 - clamped / 100)).toFixed(2));
+  const normalizeActiveData = (raw) => {
+    if (!currentConvId) return emptyActiveData('', raw?.quota);
+    if (raw?.conversation?.id && raw.conversation.id.toLowerCase() !== currentConvId) {
+      return emptyActiveData(currentConvId, raw?.quota);
+    }
+    return raw;
   };
 
   const findComposerEl = () => {
-    if (!triggerBtn.isConnected) return null;
-    let cur = triggerBtn.parentElement;
-    while (cur && cur !== document.body && cur !== document.documentElement) {
-      const r = cur.getBoundingClientRect();
-      if (r.width >= 260 && r.width <= window.innerWidth - 8) {
-        const hasInput = cur.querySelector('textarea, [contenteditable="true"]');
-        if (hasInput && r.height <= window.innerHeight * 0.65) return cur;
+    let el = triggerBtn.parentElement;
+    let best = null;
+    while (el && el !== document.body) {
+      const r = el.getBoundingClientRect();
+      if (r.width >= 300 && r.height >= 40 && r.height <= 420 && r.bottom >= window.innerHeight - 120) {
+        best = el;
       }
-      cur = cur.parentElement;
+      el = el.parentElement;
     }
-    return null;
+    return best;
   };
 
   const getTopHeaderBottom = () => {
     let maxBottom = 0;
-    for (const el of document.querySelectorAll('header, [role="banner"]')) {
+    const candidates = document.querySelectorAll('header, nav, [role="banner"]');
+    for (const el of candidates) {
       const r = el.getBoundingClientRect();
-      if (r.top <= 8 && r.height >= 28 && r.height <= 96 && r.width >= window.innerWidth * 0.4) {
+      if (r.height > 0 && r.height <= 120 && r.top <= 12 && r.width >= window.innerWidth * 0.4) {
         if (r.bottom > maxBottom) maxBottom = r.bottom;
       }
     }
@@ -492,8 +404,7 @@
     if (isOpen) {
       lastRenderKey = '';
       render();
-      positionPanel();
-      if (activeBase) fetchActive();
+      fetchActive();
     } else {
       composerRO.disconnect();
       observedComposer = null;
@@ -517,26 +428,21 @@
   window.addEventListener('resize', () => {
     if (isOpen) positionPanel();
   });
-  window.addEventListener('message', (e) => {
-    if (e.origin === TOP_ORIGIN && e.data?.type === 'agy-metrics:outside-click' && isOpen) {
-      setOpen(false);
-    }
-  });
 
-  // Watch iframe's own /c/<uuid> route directly
-  const checkIframeRoute = () => {
+  // Watch SPA /c/<uuid> route changes
+  const checkRoute = () => {
     if (location.pathname === lastPathname) return;
     lastPathname = location.pathname;
     const cid = extractConvId();
     if (cid !== currentConvId) {
       currentConvId = cid;
       if (!cid) {
-        if (activeBase) {
+        if (!isOffline) {
           lastData = emptyActiveData('', lastData?.quota);
           lastRenderKey = '';
           render();
         }
-      } else if (activeBase) {
+      } else if (!isOffline) {
         lastData = emptyActiveData(cid, lastData?.quota);
         lastRenderKey = '';
         render();
@@ -547,18 +453,18 @@
   const wrapHistory = (fn) =>
     function (...args) {
       const ret = fn.apply(this, args);
-      checkIframeRoute();
+      checkRoute();
       return ret;
     };
   history.pushState = wrapHistory(history.pushState);
   history.replaceState = wrapHistory(history.replaceState);
-  window.addEventListener('popstate', checkIframeRoute);
-  window.addEventListener('hashchange', checkIframeRoute);
+  window.addEventListener('popstate', checkRoute);
+  window.addEventListener('hashchange', checkRoute);
   if (window.navigation && typeof window.navigation.addEventListener === 'function') {
-    window.navigation.addEventListener('navigatesuccess', checkIframeRoute);
+    window.navigation.addEventListener('navigatesuccess', checkRoute);
   }
 
-  // Mount inline next to model selector; ONLY model selector + triggerBtn scroll horizontally
+  // Mount inline next to model selector
   const mountInlineButton = () => {
     const modelBtn = document.querySelector(MODEL_BTN_SEL);
     if (!modelBtn) return false;
@@ -581,7 +487,6 @@
     return true;
   };
 
-  // Leading rAF mount throttle
   let mountRaf = 0;
   const scheduleMount = () => {
     if (mountRaf) return;
@@ -591,7 +496,7 @@
     });
   };
   const mo = new MutationObserver(() => {
-    checkIframeRoute();
+    checkRoute();
     if (!triggerBtn.isConnected) scheduleMount();
   });
   mo.observe(document.body || document.documentElement, { childList: true, subtree: true });
@@ -600,7 +505,6 @@
   const kvRow = (label, valueNode, opts = null) => {
     const valProps = { className: 'kv-v' };
     if (opts) {
-      if (opts.id) valProps.id = opts.id;
       if (opts.title) valProps.title = opts.title;
     }
     return h('div', { className: 'kv' },
@@ -612,119 +516,44 @@
   const makeColgroup = () =>
     h('colgroup', null, h('col'), h('col'), h('col'), h('col'), h('col'), h('col'), h('col'));
 
-  const gmGetJson = (url, timeout = 4000) =>
-    new Promise((resolve) => {
-      GM_xmlhttpRequest({
-        method: 'GET',
-        url,
-        timeout,
-        onload: (res) => {
-          if (res.status >= 200 && res.status < 300) {
-            try {
-              resolve({ ok: true, data: JSON.parse(res.responseText) });
-            } catch {
-              resolve({ ok: false, error: '回傳格式錯誤' });
-            }
-          } else {
-            resolve({ ok: false, error: `HTTP ${res.status}` });
-          }
-        },
-        onerror: () => resolve({ ok: false, error: '無法連線到目標主機' }),
-        ontimeout: () => resolve({ ok: false, error: '連線逾時' }),
-      });
-    });
-
-  const buildActiveUrl = (base) =>
-    currentConvId ? `${base}/api/active?id=${encodeURIComponent(currentConvId)}` : `${base}/api/active`;
-
-  const submitCustomHost = async () => {
-    const base = normalizeHostToBase(hostInputDraft);
-    if (!base) {
-      hostFeedback = '格式無效，請輸入正確的 IP 或主機位址（例如 192.168.1.100）';
-      render();
-      return;
-    }
-    hostTesting = true;
-    hostFeedback = '連線測試中...';
-    render();
-
-    const fetchedConvId = currentConvId;
-    const res = await gmGetJson(buildActiveUrl(base), 3500);
-    hostTesting = false;
-    if (res.ok) {
-      storeSet(HOST_STORE_KEY, hostInputDraft.trim());
-      activeBase = base;
-      needsHostInput = false;
-      hostFeedback = '';
-      lastData = normalizeActiveData(res.data);
-      lastSigToken = '';
-      lastRenderKey = '';
-      render();
-      startPingLoop(++pollGen);
-      if (currentConvId && currentConvId !== fetchedConvId) fetchActive();
-    } else {
-      hostFeedback = `無法連線到 ${base}（${res.error}），請確認電腦端已加 --lan 啟動 agy-metrics`;
-      render();
+  const getJson = async (url, timeoutMs = 4000) => {
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const resp = await fetch(url, { signal: ctrl.signal, cache: 'no-store' });
+      if (!resp.ok) return { ok: false, error: `HTTP ${resp.status}` };
+      const data = await resp.json();
+      return { ok: true, data };
+    } catch (err) {
+      return { ok: false, error: err?.name === 'AbortError' ? '連線逾時' : '無法連線' };
+    } finally {
+      clearTimeout(tid);
     }
   };
 
-  const renderHostPrompt = () => {
-    const promptKey = `${hostTesting}|${hostFeedback}`;
-    if (promptKey === lastHostPromptKey && panelEl.querySelector('.host-form')) {
-      positionPanel();
-      return;
-    }
-    lastHostPromptKey = promptKey;
-
-    const inputEl = h('input', {
-      type: 'text',
-      className: 'host-input',
-      placeholder: '例如 192.168.1.100 或 192.168.1.100:47891',
-      value: hostInputDraft,
-      disabled: hostTesting,
-      onInput: (e) => { hostInputDraft = e.target.value; },
-      onKeydown: (e) => {
-        if (e.key === 'Enter' && !hostTesting) {
-          e.preventDefault();
-          submitCustomHost();
-        }
-      },
-    });
-    const submitBtn = h('button', {
-      type: 'button',
-      className: 'host-submit',
-      title: '連線',
-      disabled: hostTesting,
-      onClick: () => submitCustomHost(),
-    }, '→');
-
-    const boxNodes = [
-      h('div', { className: 'host-title' }, '請輸入要連線的主機 IP'),
-      h('div', { className: 'host-form' }, inputEl, submitBtn),
-    ];
-    if (hostFeedback) boxNodes.push(h('div', { className: 'host-msg' }, hostFeedback));
-    panelEl.replaceChildren(h('div', { className: 'host-box' }, ...boxNodes));
-    positionPanel();
-  };
+  const buildActiveUrl = () =>
+    currentConvId ? `${API_BASE}/api/active?id=${encodeURIComponent(currentConvId)}` : `${API_BASE}/api/active`;
 
   const render = () => {
     mountInlineButton();
 
-    if (needsHostInput) {
-      setRing(0, '#ff6b6b');
+    if (isOffline) {
       inlineLabelEl.textContent = '離線';
       lastRenderKey = '';
-      if (isOpen) renderHostPrompt();
+      if (isOpen) {
+        panelEl.replaceChildren(
+          h('div', { className: 'status-box' }, offlineReason || `無法連線到 ${API_BASE}`)
+        );
+        positionPanel();
+      }
       return;
     }
 
     if (!lastData) {
-      setRing(0, '#64748b');
       inlineLabelEl.textContent = '連線中';
       lastRenderKey = '';
       if (isOpen) {
-        lastHostPromptKey = '';
-        panelEl.replaceChildren(h('div', { className: 'host-box' }, h('div', { className: 'host-title' }, '連線中...')));
+        panelEl.replaceChildren(h('div', { className: 'status-box' }, '連線中...'));
         positionPanel();
       }
       return;
@@ -735,15 +564,10 @@
     const l = m?.latest;
     const t = m?.totals;
     const turns = m?.turns || [];
-    const ctxPct = l && l.maxContextTokens && l.contextTokens != null ? (l.contextTokens / l.maxContextTokens) * 100 : 0;
+    const hasInput = Boolean(t && t.totalIn > 0);
+    const cachePct = hasInput ? (t.cachedIn / t.totalIn) * 100 : 0;
 
-    if (l && l.maxContextTokens) {
-      setRing(ctxPct, ctxColor(ctxPct));
-      inlineLabelEl.textContent = `${ctxPct.toFixed(1)}%`;
-    } else {
-      setRing(0, '#64748b');
-      inlineLabelEl.textContent = '0.0%';
-    }
+    inlineLabelEl.textContent = `${cachePct.toFixed(1)}%`;
 
     if (!isOpen) return;
 
@@ -752,12 +576,9 @@
     const displayErr = q.error || '';
     const has3pQuota = Boolean(q.has3pQuota);
     const turnQuotaKey = turns.map((tr) => `${tr.pending ? 1 : 0}:${tr.requestCount ?? ''}:${tr.time || ''}:${tr.quotaPct ?? ''}`).join(',');
-    const renderKey = `${convId}|${t?.requests || 0}|${l?.model || ''}|${accountEmail}|${l?.contextTokens ?? ''}|${l?.maxContextTokens ?? ''}|${has3pQuota}|${turnQuotaKey}|${displayErr}`;
+    const renderKey = `${convId}|${t?.requests || 0}|${t?.totalIn || 0}|${t?.cachedIn || 0}|${l?.model || ''}|${accountEmail}|${has3pQuota}|${turnQuotaKey}|${displayErr}`;
     if (renderKey === lastRenderKey) return;
     lastRenderKey = renderKey;
-    lastHostPromptKey = '';
-
-    const cachePct = t && t.totalIn ? (t.cachedIn / t.totalIn) * 100 : 0;
 
     const prevBodyEl = shadow.getElementById('agy-table-body');
     const prevBodyTop = prevBodyEl ? prevBodyEl.scrollTop : 0;
@@ -769,20 +590,14 @@
 
     const modelText = l?.model || '—';
     const accountText = accountEmail || '—';
-    const maxCtxText = l && l.maxContextTokens ? fmtTok(l.maxContextTokens) : '—';
-    const ctxNode = l && l.contextTokens != null
-      ? h('span', null, h('span', { className: pctClass(ctxPct) }, fmtTok(l.contextTokens)), ` / ${maxCtxText}`)
-      : '—';
 
     children.push(
       h('div', { className: 'summary-wrap' },
         h('div', { className: 'sub-card' },
-          kvRow('模型名稱', modelText, { title: l?.model || '' }),
-          kvRow('帳號', accountText, { title: accountEmail })
+          kvRow('模型名稱', modelText, { title: l?.model || '' })
         ),
         h('div', { className: 'sub-card' },
-          kvRow('上下文', ctxNode),
-          kvRow('快取命中率', `${cachePct.toFixed(1)}%`)
+          kvRow('帳號', accountText, { title: accountEmail })
         )
       )
     );
@@ -865,7 +680,7 @@
     positionPanel();
   };
 
-  const stopPingLoop = () => {
+  const stopLoop = () => {
     pollGen++;
     if (pingTimer) {
       clearInterval(pingTimer);
@@ -873,42 +688,15 @@
     }
   };
 
-  const handleDisconnect = (reason) => {
-    activeBase = '';
-    lastData = null;
-    needsHostInput = true;
-    hostFeedback = reason || '連線中斷，請重新輸入主機 IP';
-    stopPingLoop();
-    render();
-  };
-
-  const fetchActive = async () => {
-    if (!activeBase) return;
-    checkIframeRoute();
-    const gen = ++fetchGen;
-    const baseSnapshot = activeBase;
-    const res = await gmGetJson(buildActiveUrl(baseSnapshot), 4000);
-    if (gen !== fetchGen) return;
-    if (res.ok) {
-      lastData = normalizeActiveData(res.data);
-      needsHostInput = false;
-      render();
-    } else if (activeBase === baseSnapshot) {
-      handleDisconnect(`無法連線到 ${baseSnapshot}（${res.error}）`);
-    }
-  };
-
-  // Single clean update loop: <1ms /api/ping every 1.5s while tab is visible
   const startPingLoop = (gen) => {
-    if (!activeBase || gen !== pollGen) return;
+    if (gen !== pollGen) return;
     if (pingTimer) clearInterval(pingTimer);
     let pingBusy = false;
     pingTimer = setInterval(async () => {
-      if (gen !== pollGen || !activeBase || document.visibilityState !== 'visible' || pingBusy) return;
-      checkIframeRoute();
+      if (gen !== pollGen || document.visibilityState !== 'visible' || pingBusy) return;
+      checkRoute();
       pingBusy = true;
-      const baseSnap = activeBase;
-      const res = await gmGetJson(`${baseSnap}/api/ping`, 2500);
+      const res = await getJson(`${API_BASE}/api/ping`, 2500);
       pingBusy = false;
       if (gen !== pollGen) return;
       if (res.ok && res.data?.token) {
@@ -918,68 +706,45 @@
         } else {
           lastSigToken = res.data.token;
         }
-      } else if (!res.ok && activeBase === baseSnap) {
-        handleDisconnect(`與 ${baseSnap} 連線中斷`);
+      } else if (!res.ok) {
+        isOffline = true;
+        offlineReason = `與 ${API_BASE} 連線中斷（${res.error}）`;
+        lastData = null;
+        stopLoop();
+        render();
       }
     }, PING_INTERVAL_MS);
   };
 
-  const autoConnect = async () => {
-    if (autoConnecting) return;
-    autoConnecting = true;
-    try {
-      const localConvId = currentConvId;
-      const localRes = await gmGetJson(buildActiveUrl(LOCAL_BASE), 1800);
-      if (localRes.ok) {
-        activeBase = LOCAL_BASE;
-        needsHostInput = false;
-        hostFeedback = '';
-        lastData = normalizeActiveData(localRes.data);
-        lastSigToken = '';
-        render();
-        startPingLoop(++pollGen);
-        if (currentConvId && currentConvId !== localConvId) fetchActive();
-        return;
-      }
-
-      const savedRaw = storeGet(HOST_STORE_KEY, '');
-      const savedBase = normalizeHostToBase(savedRaw);
-      if (savedBase && savedBase !== LOCAL_BASE) {
-        hostInputDraft = savedRaw;
-        const savedConvId = currentConvId;
-        const savedRes = await gmGetJson(buildActiveUrl(savedBase), 2500);
-        if (savedRes.ok) {
-          activeBase = savedBase;
-          needsHostInput = false;
-          hostFeedback = '';
-          lastData = normalizeActiveData(savedRes.data);
-          lastSigToken = '';
-          render();
-          startPingLoop(++pollGen);
-          if (currentConvId && currentConvId !== savedConvId) fetchActive();
-          return;
-        }
-        handleDisconnect(`無法連線到先前設定的 ${savedBase}（${savedRes.error}）`);
-        return;
-      }
-
-      needsHostInput = true;
-      hostFeedback = '';
+  const fetchActive = async () => {
+    checkRoute();
+    const gen = ++fetchGen;
+    const res = await getJson(buildActiveUrl(), 4000);
+    if (gen !== fetchGen) return;
+    if (res.ok) {
+      const wasOffline = isOffline || !lastData;
+      isOffline = false;
+      offlineReason = '';
+      lastData = normalizeActiveData(res.data);
       render();
-    } finally {
-      autoConnecting = false;
+      if (wasOffline) {
+        lastSigToken = '';
+        startPingLoop(++pollGen);
+      }
+    } else {
+      isOffline = true;
+      offlineReason = `無法連線到 ${API_BASE}（${res.error}）`;
+      lastData = null;
+      stopLoop();
+      render();
     }
   };
 
-  // Guard SPA route changes
-  setInterval(checkIframeRoute, 1000);
-
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
-      if (activeBase) fetchActive();
-      else if (!hostTesting && !autoConnecting) autoConnect();
+      fetchActive();
     }
   });
 
-  autoConnect();
+  fetchActive();
 })();

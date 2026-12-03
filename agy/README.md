@@ -6,11 +6,11 @@
 
 ## 插件與腳本功能說明
 
-### 1. `agy/agy-metrics/`（CLI / Remote Control 本地遙測後端與油猴內嵌插件）
-- **主要用途**：專為 `agy` CLI 與 `agy remote-control` 設計的零依賴本地遙測後端搭配 Tampermonkey 油猴腳本（詳見 [`agy-metrics/README.md`](./agy-metrics/README.md)），直接解析本地 `conversations/*.db` 的 Protobuf 遙測資料並透過雲端 `fetchAvailableModels` 追蹤模型額度扣減，無需安裝任何第三方套件。
+### 1. `agy/agy-metrics/`（`agy --hub` 一鍵啟動器、固定跳轉入口、本地遙測後端與油猴內嵌插件）
+- **主要用途**：專為 `agy --hub` 設計的零依賴單檔啟動器與本地遙測後端，搭配 Tampermonkey 油猴腳本（詳見 [`agy-metrics/README.md`](./agy-metrics/README.md)），直接解析本地 `conversations/*.db` 的 Protobuf 遙測資料並透過 `daemon/hub_<port>.json` 呼叫本地 Language Server `GetUserStatus` RPC 追蹤模型額度與登入帳號，無需安裝任何第三方套件（舊版 Remote Control 方案已封存至 [`archive/agy/agy-metrics-remote/`](../archive/agy/agy-metrics-remote/)）。
 - **核心設計**：
-  - **自動啟停**：由 VS Code 快捷鍵或手動執行 `ensure_server.py` 於背景啟動 `http://127.0.0.1:47891`，並在所有 `agy.exe` 關閉（如 `/exit`）後約 1 秒自動優雅退出（設有 5 秒防卡死保護上限）。
-  - **內嵌上下文監控與輪次彙總**：透過 `agy-metrics-overlay.user.js` 直接嵌在 Remote Control 對話框模型選擇器右側，即時顯示上下文比例、快取命中率、耗時、純串流速度（`tok/s`）與請求前額度（有可用 3p 模型時顯示 `請求前額度 (5h)`，否則顯示 `請求前額度`），支援 `--lan` 區網與手機連線。
+  - **單檔啟動與固定網址跳轉**：執行 `server.py` 自動以 `AGY_ENABLE_HUB=1` 啟動 `agy --hub` 並於 `http://127.0.0.1:4789` 提供固定跳轉入口 `/hub`（依請求的 `Host` 自動 `302` 帶往最新 `#t=<token>`）；若已設定原生 `$env:ANTIGRAVITY_CDE = "true"` 則同步綁定 `0.0.0.0:4789` 開放區網連線；零自訂旗標，所有參數 100% 原樣透傳給 `agy --hub`，按 `Ctrl-C` 同時優雅關閉。
+  - **內嵌快取命中率監控與輪次彙總**：透過 `agy-metrics-overlay.user.js`（`@grant none`）嵌在 Hub 對話框模型選擇器右側，以快取圖示與百分比顯示快取命中率，自動依 `location.hostname` 連線同主機 `4789` 埠；點擊展開模型名稱、帳號（儲存於本地 SQLite）與輪次明細表（含耗時、純串流 `TPS` 與請求前額度）。
 
 ### 2. `agy/login.ps1`（遠端裝置登入輔助）
 - **主要用途**：讓遠端連線裝置（例如透過手機 SSH 連進 Windows 電腦）能夠輕鬆完成 Google OAuth 登入。
@@ -32,8 +32,8 @@
   - **系統提示詞精簡 99%**：原生預設代理的 `systemInstruction` 高達 **19,254 字元**（含 `<identity>`、`<artifacts>`、`<skills>`、`<slash_commands>`、`<user_rules>` 等）；而在啟用 `excludeDefaultComponents: true` 的 `clean-template` 下，提示詞縮水至僅 **125 字元**（僅保留自訂的 System Prompt 正文）。
   - **工具宣告（`functionDeclarations`）精確控制**：預設代理會掛載 13 支工具；在 `clean-template` 下會關閉子代理、排程、搜尋等預設組件建構器，僅掛載核心基礎的 6 支工具（`read_file`、`write_file`、`edit_file`、`run_command`、`manage_task`、`ask_question`）。若自訂 `tools:` 進一步精簡，更可縮減至指定的極少數工具。
 
-### 5. `agy/sync-setup.ps1`（客製代理初始化、Skills／對話規則與輔助腳本同步）
-- **主要用途**：建立或更新 `~\.gemini\config\agents\<agent>.md`（預設為 `build`），在使用 `excludeDefaultComponents: true` 保持乾淨提示詞的同時，自動補回 `~\.agents\skills` 清單與跨對話紀錄讀取規則；並同步 `agy/latest_cid.py` 至 `~\.gemini\config\scripts\latest_cid.py`。
+### 5. `agy/sync-setup.ps1`（客製代理初始化與 Skills／對話規則同步）
+- **主要用途**：建立或更新 `~\.gemini\config\agents\<agent>.md`（預設為 `build`），在使用 `excludeDefaultComponents: true` 保持乾淨提示詞的同時，自動補回 `~\.agents\skills` 清單與跨對話紀錄讀取規則。
 - **解決的痛點**：
   - **自動建立範本**：若目標 `.md` 不存在，會自動建立含 `excludeDefaultComponents: true`、`inheritCustomizations: false`、`plugins: []` 與已驗證可用 `tools:` 清單（排除無效的 `swarm` 與強制附掛的 `manage_task`）的設定檔，並在檔頭附上遠端生成指令。
   - **冪等同步**：若檔案已存在，會更新受管欄位（`name`、`description`、`excludeDefaultComponents`、`inheritCustomizations`、`plugins`、`tools`）並保留其餘自訂 YAML 欄位與自訂正文，同時更新 `<conversation_transcript>` 與 `<skills>` 區塊，不產生多餘註解標記（`agy 1.5.16+` 雖已原生掃描 `~\.agents\skills`，但啟用 `excludeDefaultComponents: true` 會連同原生 `<skills>` 注入一起關閉，因此仍需由本腳本注入清單；而 `inheritCustomizations: false` + `plugins: []` 則用來隔離全域 hooks、plugins 與 workflows）。
@@ -56,12 +56,17 @@
   ```powershell
   agy plugin install https://github.com/Artin0123/harness-setup/tree/master/agy/agy-metrics
   ```
-- **安裝油猴腳本**：開啟 [GitHub Raw 油猴腳本](https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js) 安裝到 Tampermonkey 即可在 Remote Control 頁面內嵌顯示並自動檢查更新；透過下方的 VS Code 快捷鍵或手動執行 `ensure_server.py` 拉起背景後端服務，若需手動優雅關閉可執行 `irm -Method Post http://127.0.0.1:47891/api/shutdown`。
-- **VS Code 快捷鍵自動啟動範例（自動接續最新有效專案對話 + 就緒後直達網頁 + `--lan`）**：
-  先執行 `irm https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/sync-setup.ps1 | iex` 同步 [`agy/latest_cid.py`](./latest_cid.py)（`latest_cid.py` 與 `ensure_server.py` 皆優先挑選所屬 `~\.gemini\config\projects\<project_id>.json` 存在的最新頂層對話，自動略過 `outside-of-project` 與已刪專案以避免 CLI 跳出 `Invalid Project` 警告；若全庫皆無有效專案對話則統一退回最新一筆頂層對話。純 CLI 也可單獨執行 `agy -r (python "$env:USERPROFILE\.gemini\config\scripts\latest_cid.py")` 直接進對話打 `/compact`）：
+- **安裝油猴腳本**：開啟 [GitHub Raw 油猴腳本](https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js) 安裝到 Tampermonkey 即可在 Hub 頁面內嵌顯示並自動檢查更新；電腦固定開 `http://localhost:4789/hub`、區網手機固定開 `http://<電腦區網IP>:4789/hub` 即可自動跳轉至最新 `#t=<token>`。
+- **VS Code 快捷鍵一鍵啟動範例（開啟區網，僅啟動服務）**：
   ```json
   "args": {
-    "text": "python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\ensure_server.py\" --lan --open-remote; $cid = python \"$env:USERPROFILE\\.gemini\\config\\scripts\\latest_cid.py\"; if ($cid) { agy -r $cid --remote-control } else { agy --remote-control }\r"
+    "text": "$env:ANTIGRAVITY_CDE = 'true'; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
+  }
+  ```
+- **VS Code 快捷鍵一鍵啟動範例（開啟區網 + 自動開啟瀏覽器）**：
+  ```json
+  "args": {
+    "text": "$env:ANTIGRAVITY_CDE = 'true'; Start-Job { $dl = (Get-Date).AddSeconds(30); while ((Get-Date) -lt $dl) { try { ([Net.Sockets.TcpClient]::new('127.0.0.1', 4789)).Close(); Start-Process http://localhost:4789/hub; break } catch { Start-Sleep -Milliseconds 100 } } } | Out-Null; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
   }
   ```
 
