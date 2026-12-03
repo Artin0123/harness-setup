@@ -617,9 +617,9 @@ class TestServerCore(unittest.TestCase):
 class TestEnsureServer(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        hooks_dir = str(Path(__file__).resolve().parent / "hooks")
-        if hooks_dir not in sys.path:
-            sys.path.insert(0, hooks_dir)
+        plugin_dir = str(Path(__file__).resolve().parent)
+        if plugin_dir not in sys.path:
+            sys.path.insert(0, plugin_dir)
         import ensure_server as es  # noqa: E402
         cls.es = es
 

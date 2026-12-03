@@ -9,7 +9,7 @@
 ### 1. `agy/agy-metrics/`（CLI / Remote Control 本地遙測後端與油猴內嵌插件）
 - **主要用途**：專為 `agy` CLI 與 `agy remote-control` 設計的零依賴本地遙測後端搭配 Tampermonkey 油猴腳本（詳見 [`agy-metrics/README.md`](./agy-metrics/README.md)），直接解析本地 `conversations/*.db` 的 Protobuf 遙測資料並透過雲端 `fetchAvailableModels` 追蹤模型額度扣減，無需安裝任何第三方套件。
 - **核心設計**：
-  - **自動啟停**：由 `hooks.json` 的 `SessionStart` Hook（建立新對話時）或 VS Code 快捷鍵於背景啟動 `http://127.0.0.1:47891`，並在所有 `agy.exe` 關閉（如 `/exit`）後約 1 秒自動優雅退出（設有 5 秒防卡死保護上限）。
+  - **自動啟停**：由 VS Code 快捷鍵或手動執行 `ensure_server.py` 於背景啟動 `http://127.0.0.1:47891`，並在所有 `agy.exe` 關閉（如 `/exit`）後約 1 秒自動優雅退出（設有 5 秒防卡死保護上限）。
   - **內嵌上下文監控與輪次彙總**：透過 `agy-metrics-overlay.user.js` 直接嵌在 Remote Control 對話框模型選擇器右側，即時顯示上下文比例、快取命中率、耗時、純串流速度（`tok/s`）與請求前額度（有可用 3p 模型時顯示 `請求前額度 (5h)`，否則顯示 `請求前額度`），支援 `--lan` 區網與手機連線。
 
 ### 2. `agy/login.ps1`（遠端裝置登入輔助）
@@ -56,12 +56,12 @@
   ```powershell
   agy plugin install https://github.com/Artin0123/harness-setup/tree/master/agy/agy-metrics
   ```
-- **安裝油猴腳本**：啟動 `agy` 後會自動拉起背景後端服務，開啟 [GitHub Raw 油猴腳本](https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js) 安裝到 Tampermonkey 即可在 Remote Control 頁面內嵌顯示並自動檢查更新；若需手動優雅關閉，可執行 `irm -Method Post http://127.0.0.1:47891/api/shutdown`。
+- **安裝油猴腳本**：開啟 [GitHub Raw 油猴腳本](https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js) 安裝到 Tampermonkey 即可在 Remote Control 頁面內嵌顯示並自動檢查更新；透過下方的 VS Code 快捷鍵或手動執行 `ensure_server.py` 拉起背景後端服務，若需手動優雅關閉可執行 `irm -Method Post http://127.0.0.1:47891/api/shutdown`。
 - **VS Code 快捷鍵自動啟動範例（自動接續最新有效專案對話 + 就緒後直達網頁 + `--lan`）**：
   先執行 `irm https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/sync-setup.ps1 | iex` 同步 [`agy/latest_cid.py`](./latest_cid.py)（`latest_cid.py` 與 `ensure_server.py` 皆優先挑選所屬 `~\.gemini\config\projects\<project_id>.json` 存在的最新頂層對話，自動略過 `outside-of-project` 與已刪專案以避免 CLI 跳出 `Invalid Project` 警告；若全庫皆無有效專案對話則統一退回最新一筆頂層對話。純 CLI 也可單獨執行 `agy -r (python "$env:USERPROFILE\.gemini\config\scripts\latest_cid.py")` 直接進對話打 `/compact`）：
   ```json
   "args": {
-    "text": "python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\hooks\\ensure_server.py\" --lan --open-remote; $cid = python \"$env:USERPROFILE\\.gemini\\config\\scripts\\latest_cid.py\"; if ($cid) { agy -r $cid --remote-control } else { agy --remote-control }\r"
+    "text": "python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\ensure_server.py\" --lan --open-remote; $cid = python \"$env:USERPROFILE\\.gemini\\config\\scripts\\latest_cid.py\"; if ($cid) { agy -r $cid --remote-control } else { agy --remote-control }\r"
   }
   ```
 
