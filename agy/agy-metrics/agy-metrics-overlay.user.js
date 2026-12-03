@@ -128,15 +128,6 @@
     return `${Math.floor(totalMin / 60)}h${totalMin % 60}m`;
   };
 
-  const fmtAge = (ms) => {
-    if (!ms) return '—';
-    const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-    if (s < 60) return `${s} 秒前`;
-    if (s < 3600) return `${Math.floor(s / 60)} 分 ${s % 60} 秒前`;
-    if (s < 86400) return `${Math.floor(s / 3600)} 時 ${Math.floor((s % 3600) / 60)} 分前`;
-    return `${Math.floor(s / 86400)} 天 ${Math.floor((s % 86400) / 3600)} 時前`;
-  };
-
   // Razor-thin scrollbar style for the model+plugin horizontal scroll container
   if (!document.getElementById(SCROLL_STYLE_ID)) {
     const scStyle = document.createElement('style');
@@ -407,7 +398,6 @@
   let lastPathname = location.pathname;
   let currentConvId = extractConvId();
   let lastData = null;
-  let lastMtimeMs = 0;
   let lastRenderKey = '';
   let fetchGen = 0;
   let observedComposer = null;
@@ -762,12 +752,11 @@
     const displayErr = q.error || '';
     const has3pQuota = Boolean(q.has3pQuota);
     const turnQuotaKey = turns.map((tr) => `${tr.pending ? 1 : 0}:${tr.requestCount ?? ''}:${tr.time || ''}:${tr.quotaPct ?? ''}`).join(',');
-    const renderKey = `${convId}|${m?.mtimeMs || 0}|${t?.requests || 0}|${l?.model || ''}|${accountEmail}|${l?.contextTokens ?? ''}|${l?.maxContextTokens ?? ''}|${has3pQuota}|${turnQuotaKey}|${displayErr}`;
+    const renderKey = `${convId}|${t?.requests || 0}|${l?.model || ''}|${accountEmail}|${l?.contextTokens ?? ''}|${l?.maxContextTokens ?? ''}|${has3pQuota}|${turnQuotaKey}|${displayErr}`;
     if (renderKey === lastRenderKey) return;
     lastRenderKey = renderKey;
     lastHostPromptKey = '';
 
-    lastMtimeMs = m?.mtimeMs || 0;
     const cachePct = t && t.totalIn ? (t.cachedIn / t.totalIn) * 100 : 0;
 
     const prevBodyEl = shadow.getElementById('agy-table-body');
@@ -780,21 +769,19 @@
 
     const modelText = l?.model || '—';
     const accountText = accountEmail || '—';
-    const usedCtxNode = l && l.contextTokens != null
-      ? h('span', { className: pctClass(ctxPct) }, fmtTok(l.contextTokens))
-      : '—';
     const maxCtxText = l && l.maxContextTokens ? fmtTok(l.maxContextTokens) : '—';
+    const ctxNode = l && l.contextTokens != null
+      ? h('span', null, h('span', { className: pctClass(ctxPct) }, fmtTok(l.contextTokens)), ` / ${maxCtxText}`)
+      : '—';
 
     children.push(
       h('div', { className: 'summary-wrap' },
         h('div', { className: 'sub-card' },
           kvRow('模型名稱', modelText, { title: l?.model || '' }),
-          kvRow('已用上下文', usedCtxNode),
-          kvRow('上下文上限', maxCtxText)
+          kvRow('帳號', accountText, { title: accountEmail })
         ),
         h('div', { className: 'sub-card' },
-          kvRow('帳號', accountText, { title: accountEmail }),
-          kvRow('上次請求', fmtAge(lastMtimeMs), { id: 'agy-last-age' }),
+          kvRow('上下文', ctxNode),
           kvRow('快取命中率', `${cachePct.toFixed(1)}%`)
         )
       )
@@ -984,13 +971,8 @@
     }
   };
 
-  // Lightweight 1s local tick updates relative age text and guards SPA route changes
-  setInterval(() => {
-    checkIframeRoute();
-    if (!isOpen || !lastMtimeMs || needsHostInput) return;
-    const el = shadow.getElementById('agy-last-age');
-    if (el) el.textContent = fmtAge(lastMtimeMs);
-  }, 1000);
+  // Guard SPA route changes
+  setInterval(checkIframeRoute, 1000);
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {

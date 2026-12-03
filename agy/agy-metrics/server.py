@@ -289,13 +289,10 @@ def inspect_conversation(cid: str) -> dict | None:
     except OSError:
         return None
 
-    prev_reqs = -1
     with _CONV_CACHE_LOCK:
         cached = _CONV_CACHE.get(cid)
-        if cached:
-            if cached[0] == db_mtime and cached[1] == wal_mtime and cached[2] == wal_size:
-                return cached[3]
-            prev_reqs = (cached[3].get("totals") or {}).get("requests", 0)
+        if cached and cached[0] == db_mtime and cached[1] == wal_mtime and cached[2] == wal_size:
+            return cached[3]
 
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
@@ -320,22 +317,16 @@ def inspect_conversation(cid: str) -> dict | None:
         if item:
             requests.append(item)
 
-    mtime_ms = int(max(db_mtime, wal_mtime) / 1_000_000)
-
     if not requests:
         result = {
             "id": cid,
             "latest": None,
             "totals": None,
             "turns": [],
-            "mtimeMs": mtime_ms,
         }
         with _CONV_CACHE_LOCK:
             _CONV_CACHE[cid] = (db_mtime, wal_mtime, wal_size, result)
         return result
-
-    if prev_reqs >= 0 and len(requests) > prev_reqs:
-        mtime_ms = max(mtime_ms, int(time.time() * 1000))
 
     latest = requests[-1]
     turns = group_by_turns(requests, user_steps)
@@ -349,7 +340,6 @@ def inspect_conversation(cid: str) -> dict | None:
         "latest": latest,
         "totals": totals,
         "turns": turns,
-        "mtimeMs": mtime_ms,
     }
     with _CONV_CACHE_LOCK:
         if len(_CONV_CACHE) > 128:
@@ -1187,12 +1177,9 @@ class QuotaTracker:
                 t_obj["quotaPct"] = _pct(qmap, m_name)
             turns_out.append(t_obj)
 
-        pending_mtime = int(still_pending[-1][1] * 1000) if still_pending else 0
         out = dict(metrics) if metrics else {
-            "id": cid, "latest": None, "totals": None, "turns": [], "mtimeMs": pending_mtime,
+            "id": cid, "latest": None, "totals": None, "turns": [],
         }
-        if still_pending:
-            out["mtimeMs"] = max(int(out.get("mtimeMs") or 0), pending_mtime)
         out["turns"] = turns_out
         if cid_has_3p is not None:
             out["_has3pQuota"] = cid_has_3p

@@ -330,7 +330,6 @@ class TestServerCore(unittest.TestCase):
             # Before DB writes: pending row appears with time & requestCount=1, without guessing Gemini model
             pending_res = qt.resolve_and_attach_turns(cid, None)
             self.assertIsNone(pending_res["latest"])
-            self.assertEqual(pending_res["mtimeMs"], int(self.T0 * 1000))
             self.assertEqual(len(pending_res["turns"]), 1)
             self.assertTrue(pending_res["turns"][0]["pending"])
             self.assertEqual(pending_res["turns"][0]["requestCount"], 1)
@@ -381,7 +380,6 @@ class TestServerCore(unittest.TestCase):
                 "id": cid,
                 "latest": {"model": "Claude Sonnet 5.5 (Medium)"},
                 "totals": {"requests": 2},
-                "mtimeMs": int((self.T0 - 600) * 1000),
                 "turns": [{"turnNo": 1, "requestCount": 2, "startReq": 1, "endReq": 2, "model": "Claude Sonnet 5.5 (Medium)", "time": "12/01 13:55"}],
             }
             with mock.patch.object(server, "inspect_conversation", return_value=db_metrics):
@@ -392,7 +390,6 @@ class TestServerCore(unittest.TestCase):
                 self.assertTrue(qt.fetch_for_pending(row_id))
 
             res = qt.resolve_and_attach_turns(cid, db_metrics)
-            self.assertEqual(res["mtimeMs"], int(self.T0 * 1000))
             self.assertEqual(len(res["turns"]), 2)
             self.assertTrue(res["turns"][0]["pending"])
             self.assertEqual(res["turns"][0]["requestCount"], 1)
