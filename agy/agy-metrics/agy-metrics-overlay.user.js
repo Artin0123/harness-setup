@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         agy-metrics Hub 內嵌遙測監控
 // @namespace    https://github.com/Artin0123/harness-setup
-// @version      3.0.3
-// @description  在 Antigravity Hub 對話框模型選擇器右側內嵌快取命中率指示器，點擊展開模型、帳號、輪次統計與請求前額度，自動對應同主機 4789 後端（支援區網與手機）。
+// @version      3.1.0
+// @description  在 Antigravity Hub 對話框模型選擇器右側內嵌快取命中率指示器，點擊展開模型、帳號、輪次統計與請求前額度，自動對應同主機 4789 後端（支援區網與手機），並為自定義代理補上 /compact 與 /goal 所需的內建 hook。
 // @updateURL    https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @downloadURL  https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @match        http://*/*
 // @grant        none
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (() => {
@@ -16,6 +16,79 @@
   const HUB_PORT = '4400';
   if (location.port !== HUB_PORT) return;
 
+  // --- Custom Agent Hook Injector (must install at document-start before SPA calls GetAgentScripts) ---
+  // message_delivery: 中途插隊訊息投遞；context_summary: /compact 與自動壓縮（須位於 preInvocationHooks 最後）
+  // goal_stop: /goal 目標完成檢查（未輸入 /goal 時無作用，不注入任何額外系統提示詞）
+  const CUSTOM_AGENT_PRE_HOOKS = ['message_delivery', 'context_summary'];
+  const CUSTOM_AGENT_STOP_HOOKS = ['goal_stop'];
+  const GET_AGENT_SCRIPTS_RE = /\/exa\.language_server_pb\.LanguageServerService\/GetAgentScripts(?:\?|$)/;
+
+  const ensureBuiltinHooks = (list, names, keepLastName) => {
+    const out = Array.isArray(list) ? list.slice() : [];
+    for (const name of names) {
+      if (!out.some((item) => item && item.name === name)) {
+        out.push({ name, builtin: true });
+      }
+    }
+    if (keepLastName) {
+      const idx = out.findIndex((item) => item && item.name === keepLastName);
+      if (idx !== -1 && idx !== out.length - 1) {
+        const [item] = out.splice(idx, 1);
+        out.push(item);
+      }
+    }
+    return out;
+  };
+
+  const patchAgentScriptsResponse = (data) => {
+    if (!data || !Array.isArray(data.agentScripts)) return false;
+    let mutated = false;
+    for (const agent of data.agentScripts) {
+      const mixin = agent?.config?.agentConfig?.mixinConfig;
+      if (!mixin || typeof mixin !== 'object') continue;
+      if (CUSTOM_AGENT_PRE_HOOKS.length > 0) {
+        mixin.preInvocationHooks = ensureBuiltinHooks(
+          mixin.preInvocationHooks,
+          CUSTOM_AGENT_PRE_HOOKS,
+          'context_summary',
+        );
+        mutated = true;
+      }
+      if (CUSTOM_AGENT_STOP_HOOKS.length > 0) {
+        mixin.stopHooks = ensureBuiltinHooks(mixin.stopHooks, CUSTOM_AGENT_STOP_HOOKS, null);
+        mutated = true;
+      }
+    }
+    return mutated;
+  };
+
+  if (!window.__agyAgentHooksPatched && typeof window.fetch === 'function') {
+    window.__agyAgentHooksPatched = true;
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const resp = await origFetch(input, init);
+      try {
+        const url = typeof input === 'string' ? input : (input && input.url) || '';
+        if (!GET_AGENT_SCRIPTS_RE.test(url)) return resp;
+        const ct = resp.headers.get('content-type') || '';
+        if (!ct.includes('json')) return resp;
+        const data = await resp.clone().json();
+        if (!patchAgentScriptsResponse(data)) return resp;
+        const headers = new Headers(resp.headers);
+        headers.delete('content-length');
+        headers.delete('content-encoding');
+        return new Response(JSON.stringify(data), {
+          status: resp.status,
+          statusText: resp.statusText,
+          headers,
+        });
+      } catch {
+        return resp;
+      }
+    };
+  }
+
+  const bootUi = () => {
   const METRICS_PORT = 4789;
   const PING_INTERVAL_MS = 1000;
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -765,4 +838,11 @@
   });
 
   fetchActive();
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootUi, { once: true });
+  } else {
+    bootUi();
+  }
 })();
