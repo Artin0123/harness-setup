@@ -17,6 +17,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1279,11 +1280,17 @@ _CDE_ENV_KEYS = (
     "CLOUD_SHELL",
     "ANTIGRAVITY_CDE",
 )
+_OPEN_BROWSER_ENV_KEY = "AGY_METRICS_OPEN_BROWSER"
 
 
 def is_cde_mode(env: dict[str, str] | None = None) -> bool:
     src = os.environ if env is None else env
     return any(src.get(k) == "true" for k in _CDE_ENV_KEYS)
+
+
+def should_open_browser(env: dict[str, str] | None = None) -> bool:
+    src = os.environ if env is None else env
+    return (src.get(_OPEN_BROWSER_ENV_KEY) or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def build_hub_command(exe: str, extra_args: list[str]) -> list[str]:
@@ -1294,6 +1301,7 @@ def build_hub_command(exe: str, extra_args: list[str]) -> list[str]:
 def build_hub_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ if base_env is None else base_env)
     env["AGY_ENABLE_HUB"] = "1"
+    env.pop(_OPEN_BROWSER_ENV_KEY, None)
     return env
 
 
@@ -1648,6 +1656,8 @@ def main(argv: list[str] | None = None) -> int:
 
     fixed_local_url = f"http://localhost:{DEFAULT_PORT}"
     lan_ip = detect_lan_ipv4() if lan_mode else ""
+    open_browser = should_open_browser()
+    browser_opened = False
 
     cmd = build_hub_command(exe, extra_args)
     env = build_hub_env()
@@ -1665,6 +1675,7 @@ def main(argv: list[str] | None = None) -> int:
                 pass
 
     def _pump_output() -> None:
+        nonlocal browser_opened
         for line in proc.iter_lines():
             sys.stdout.write(line)
             sys.stdout.flush()
@@ -1675,6 +1686,13 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  ➜  Fixed URL (local):     {fixed_local_url}", flush=True)
                     if lan_ip:
                         print(f"  ➜  Fixed URL (LAN):       http://{lan_ip}:{DEFAULT_PORT}", flush=True)
+                    if open_browser and not browser_opened:
+                        browser_opened = True
+                        threading.Thread(
+                            target=webbrowser.open,
+                            args=(fixed_local_url,),
+                            daemon=True,
+                        ).start()
 
     pump_thread = threading.Thread(target=_pump_output, daemon=True)
     pump_thread.start()

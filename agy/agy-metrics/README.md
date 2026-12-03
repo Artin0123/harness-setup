@@ -50,11 +50,11 @@ agy plugin install https://github.com/Artin0123/harness-setup/tree/master/agy/ag
 }
 ```
 
-啟動並自動開啟本機瀏覽器（背景以 `TcpClient` 輪詢 `127.0.0.1:4789` 就緒後立即開啟，若 Hub 仍在啟動中等待頁會每秒自動重整直到跳轉）：
+啟動並自動開啟本機瀏覽器（設定 `AGY_METRICS_OPEN_BROWSER=1` 後，`server.py` 會在擷取到最新 `#t=<token>` 的當下直接開啟 `http://localhost:4789`，無需外部輪詢也不會閃過等待頁）：
 
 ```json
 "args": {
-  "text": "$env:ANTIGRAVITY_CDE = 'true'; Start-Job { $dl = (Get-Date).AddSeconds(30); while ((Get-Date) -lt $dl) { try { ([Net.Sockets.TcpClient]::new('127.0.0.1', 4789)).Close(); Start-Process http://localhost:4789; break } catch { Start-Sleep -Milliseconds 100 } } } | Out-Null; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
+  "text": "$env:ANTIGRAVITY_CDE = 'true'; $env:AGY_METRICS_OPEN_BROWSER = '1'; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
 }
 ```
 
