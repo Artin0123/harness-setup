@@ -348,9 +348,9 @@ class TestServerCore(unittest.TestCase):
             self.assertNotIn("pending", bound_res["turns"][0])
             self.assertAlmostEqual(bound_res["turns"][0]["quotaPct"], 60.0, places=4)
 
-            # New QuotaTracker instance restores has_3p_quota() from latest DB row on startup
+            # New QuotaTracker instance defaults has_3p_quota() to False on startup
             qt_restarted = server.QuotaTracker(Path(td) / "quota.db")
-            self.assertTrue(qt_restarted.has_3p_quota())
+            self.assertFalse(qt_restarted.has_3p_quota())
 
             # Per-conversation has3pQuota: Free conversation stays False even when tracker is True (Pro)
             free_cid = "c0000000-0000-0000-0000-000000000099"

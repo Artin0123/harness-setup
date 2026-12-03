@@ -879,14 +879,6 @@ class QuotaTracker:
                 "CREATE INDEX IF NOT EXISTS idx_tq_conv ON turn_quotas(conversation_id)"
             )
             conn.commit()
-            row = conn.execute(
-                "SELECT quotas_json FROM turn_quotas WHERE quotas_json IS NOT NULL ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-            if row and row[0]:
-                try:
-                    self._has_3p_quota = "3p" in json.loads(row[0])
-                except Exception:
-                    pass
         finally:
             conn.close()
 
