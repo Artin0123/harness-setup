@@ -1290,7 +1290,7 @@ def is_cde_mode(env: dict[str, str] | None = None) -> bool:
 
 def should_open_browser(env: dict[str, str] | None = None) -> bool:
     src = os.environ if env is None else env
-    return (src.get(_OPEN_BROWSER_ENV_KEY) or "").strip().lower() in ("1", "true", "yes", "on")
+    return src.get(_OPEN_BROWSER_ENV_KEY) == "1"
 
 
 def build_hub_command(exe: str, extra_args: list[str]) -> list[str]:

@@ -476,9 +476,7 @@ class TestHttpEndpoints(unittest.TestCase):
     def test_open_browser_env_and_hub_env_isolation(self):
         self.assertFalse(server.should_open_browser({}))
         self.assertFalse(server.should_open_browser({"AGY_METRICS_OPEN_BROWSER": "0"}))
-        self.assertFalse(server.should_open_browser({"AGY_METRICS_OPEN_BROWSER": "false"}))
-        for val in ("1", "true", "TRUE", "yes", "on"):
-            self.assertTrue(server.should_open_browser({"AGY_METRICS_OPEN_BROWSER": val}))
+        self.assertTrue(server.should_open_browser({"AGY_METRICS_OPEN_BROWSER": "1"}))
 
         hub_env = server.build_hub_env({"AGY_METRICS_OPEN_BROWSER": "1", "PATH": "x"})
         self.assertEqual(hub_env.get("AGY_ENABLE_HUB"), "1")
