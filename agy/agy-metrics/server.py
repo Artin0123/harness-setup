@@ -682,7 +682,6 @@ class QuotaTracker:
         self.db_path = db_path
         self._lock = threading.Lock()
         self._cli_refresh_lock = threading.Lock()
-        self._last_fetch_ts: float = 0.0
         self._last_cli_refresh_ts: float = 0.0
         self._last_token: str | None = None
         self._last_email: str = ""
@@ -794,25 +793,13 @@ class QuotaTracker:
                 return (tok, exp, email)
             return (None, None, None)
 
-    def _fetch_snapshot(
-        self, force: bool = False, min_interval: float = 0.0, bypass_cooldown: bool = False
-    ) -> tuple[dict[str, float] | None, str]:
-        now = time.time()
+    def _fetch_snapshot(self) -> tuple[dict[str, float] | None, str]:
         token, _, email = read_oauth_token()
         curr_email = _norm_email(email)
         with self._lock:
             token_changed = bool(token and token != self._last_token)
             prev_email = _norm_email(self._last_email)
             email_changed = bool(curr_email and prev_email and curr_email != prev_email)
-            cooldown = 0.0 if bypass_cooldown else (2.0 if force else min_interval)
-            if (
-                not token_changed
-                and not email_changed
-                and cooldown > 0.0
-                and (now - self._last_fetch_ts < cooldown)
-            ):
-                return None, self._last_email
-            self._last_fetch_ts = now
             self._last_token = token
             if curr_email:
                 self._last_email = curr_email
@@ -864,14 +851,6 @@ class QuotaTracker:
                 self._last_email = curr_email
         return buckets, curr_email
 
-    def refresh(self, force: bool = False, min_interval: float = 2.0) -> bool:
-        buckets, _ = self._fetch_snapshot(force=force, min_interval=min_interval)
-        if buckets is None:
-            return False
-        with self._lock:
-            self._version += 1
-        return True
-
     def record_pending_turn(self, cid: str, ts: float, turn_time: str) -> int:
         """Create a pending pre-request quota & account row as soon as the user sends a message."""
         info = inspect_conversation(cid)
@@ -899,8 +878,8 @@ class QuotaTracker:
         return row_id
 
     def fetch_for_pending(self, row_id: int) -> bool:
-        """Fetch pre-request remaining quota & account email from local LS GetUserStatus RPC."""
-        buckets, email = self._fetch_snapshot(bypass_cooldown=True)
+        """Fetch pre-request remaining quota from CloudCode fetchAvailableModels and account email from local OAuth token."""
+        buckets, email = self._fetch_snapshot()
         if not buckets:
             with self._lock:
                 self._version += 1
@@ -1148,10 +1127,7 @@ def start_quota_watcher() -> None:
     threading.Thread(target=_loop, daemon=True).start()
 
 
-def get_active_payload(requested_cid: str = "", force_refresh: bool = False) -> dict:
-    if force_refresh:
-        QUOTA_TRACKER.refresh(force=True)
-
+def get_active_payload(requested_cid: str = "") -> dict:
     cid = requested_cid.strip().lower()
     conv_meta = None
     if is_valid_cid(cid):
@@ -1245,8 +1221,7 @@ class Handler(BaseHTTPRequestHandler):
                 or qs.get("cid", [""])[0]
                 or qs.get("conversation_id", [""])[0]
             )
-            force = qs.get("refresh", ["0"])[0] in ("1", "true")
-            data = get_active_payload(requested_cid=cid, force_refresh=force)
+            data = get_active_payload(requested_cid=cid)
             self._send(
                 200,
                 "application/json; charset=utf-8",

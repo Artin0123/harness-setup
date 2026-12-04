@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         agy-metrics Hub 內嵌遙測監控
 // @namespace    https://github.com/Artin0123/harness-setup
-// @version      3.2.0
+// @version      3.2.1
 // @description  在 Antigravity Hub 對話框模型選擇器右側內嵌快取命中率指示器，點擊展開模型、帳號、輪次統計與請求前額度，自動對應同主機 4789 後端（支援區網與手機），並為自定義代理補上 /compact 與 /goal 所需的內建 hook。
 // @updateURL    https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
 // @downloadURL  https://raw.githubusercontent.com/Artin0123/harness-setup/master/agy/agy-metrics/agy-metrics-overlay.user.js
@@ -497,8 +497,8 @@
     let observedComposer = null;
 
     const emptyActiveData = (cid, quota = null) => ({
-      conversation: cid ? { id: cid } : null,
-      metrics: cid ? { id: cid, latest: null, totals: null, turns: [] } : null,
+      conversation: { id: cid },
+      metrics: { id: cid, latest: null, totals: null, turns: [] },
       accountEmail: '',
       quota: {
         error: quota?.error ?? null,
@@ -507,7 +507,6 @@
     });
 
     const normalizeActiveData = (raw) => {
-      if (!currentConvId) return emptyActiveData('', raw?.quota);
       if (raw?.conversation?.id && raw.conversation.id.toLowerCase() !== currentConvId) {
         return emptyActiveData(currentConvId, raw?.quota);
       }
@@ -628,10 +627,12 @@
         if (!cid) {
           if (isOpen) setOpen(false);
           if (triggerBtn.isConnected) triggerBtn.remove();
-          if (!isOffline) {
-            lastData = emptyActiveData('', lastData?.quota);
-            lastRenderKey = '';
-          }
+          stopLoop();
+          lastData = null;
+          lastRenderKey = '';
+          lastSigToken = '';
+          isOffline = false;
+          offlineReason = '';
         } else {
           if (!isOffline) {
             lastData = emptyActiveData(cid, lastData?.quota);
@@ -730,7 +731,7 @@
     };
 
     const buildActiveUrl = () =>
-      currentConvId ? `${API_BASE}/api/active?id=${encodeURIComponent(currentConvId)}` : `${API_BASE}/api/active`;
+      `${API_BASE}/api/active?id=${encodeURIComponent(currentConvId)}`;
 
     const render = () => {
       mountInlineButton();
@@ -916,6 +917,7 @@
 
     const fetchActive = async () => {
       checkRoute();
+      if (!currentConvId) return;
       const gen = ++fetchGen;
       const res = await getJson(buildActiveUrl(), 4000);
       if (gen !== fetchGen) return;
@@ -939,12 +941,12 @@
     };
 
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' && currentConvId) {
         fetchActive();
       }
     });
 
-    fetchActive();
+    if (currentConvId) fetchActive();
   };
 
   if (document.readyState === 'loading') {
