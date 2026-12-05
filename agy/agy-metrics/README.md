@@ -34,11 +34,13 @@ agy plugin install https://github.com/Artin0123/harness-setup/tree/master/agy/ag
 - **啟動方式**：
   ```powershell
   # 本機啟動
-  python "$env:USERPROFILE\.gemini\config\plugins\agy-metrics\server.py"
+  $env:AGY_CLI_DISABLE_AUTO_UPDATE = "true"; python "$env:USERPROFILE\.gemini\config\plugins\agy-metrics\server.py"
 
   # 開啟區網／手機連線（與原生 agy --hub 相同）
-  $env:ANTIGRAVITY_CDE = "true"; python "$env:USERPROFILE\.gemini\config\plugins\agy-metrics\server.py"
+  $env:ANTIGRAVITY_CDE = "true"; $env:AGY_CLI_DISABLE_AUTO_UPDATE = "true"; python "$env:USERPROFILE\.gemini\config\plugins\agy-metrics\server.py"
   ```
+
+  > **提示**：`$env:AGY_CLI_DISABLE_AUTO_UPDATE = "true"` 為 `agy` 原生環境變數（值必須為小寫 `"true"`），可停用每 15 分鐘一次的背景自動更新檢查，避免背景刷新 Token 時在 Windows 畫面上閃出終端機視窗。
 
 ### 選配：VS Code 快捷鍵一鍵啟動
 
@@ -46,7 +48,7 @@ agy plugin install https://github.com/Artin0123/harness-setup/tree/master/agy/ag
 
 ```json
 "args": {
-  "text": "$env:ANTIGRAVITY_CDE = 'true'; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
+  "text": "$env:ANTIGRAVITY_CDE = 'true'; $env:AGY_CLI_DISABLE_AUTO_UPDATE = 'true'; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
 }
 ```
 
@@ -54,7 +56,7 @@ agy plugin install https://github.com/Artin0123/harness-setup/tree/master/agy/ag
 
 ```json
 "args": {
-  "text": "$env:ANTIGRAVITY_CDE = 'true'; $env:AGY_METRICS_OPEN_BROWSER = '1'; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
+  "text": "$env:ANTIGRAVITY_CDE = 'true'; $env:AGY_CLI_DISABLE_AUTO_UPDATE = 'true'; $env:AGY_METRICS_OPEN_BROWSER = '1'; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
 }
 ```
 

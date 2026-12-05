@@ -27,7 +27,7 @@ Coding Agent 的環境修復設置合集。Windows 上以原生 PowerShell 為�
 
 ### agy-metrics（Antigravity CLI 插件）
 
-- **解決的問題**：`agy` CLI 與 `agy remote-control` 原生不顯示即時上下文佔用、快取命中率、耗時、純串流速度（`tok/s`）、輪次統計與 5 小時額度扣減。本插件以零外部依賴的 Python 3 標準庫提供本地遙測後端（`http://127.0.0.1:47891`）搭配 Tampermonkey 油猴內嵌腳本，支援 `--lan` 區網／手機連線，並在所有 `agy.exe` 關閉後約 1 秒自動退出。詳見 [`agy/agy-metrics/README.md`](agy/agy-metrics/README.md)。
+- **解決的問題**：`agy --hub` 原生不顯示快取命中率、耗時、純串流速度（`tok/s`）、輪次明細與即時額度扣減，且每次啟動 `#t=<token>` 都會變動。本插件以零外部依賴的 Python 3 標準庫提供 `agy --hub` 單檔啟動器、固定網址跳轉入口（`http://127.0.0.1:4789`）與本地遙測後端，搭配 Tampermonkey 油猴內嵌腳本（另為無前置 hook 的自定義 `.md` 代理補齊 `/compact` 與 `/goal`），支援原生 `$env:ANTIGRAVITY_CDE = "true"` 區網／手機連線。詳見 [`agy/agy-metrics/README.md`](agy/agy-metrics/README.md)。
 
 ### agy-tools（Antigravity CLI 輔助腳本）
 
@@ -98,7 +98,7 @@ cp -r opencode/pwsh-profile-loader ~/.config/opencode/plugins/
 agy plugin install https://github.com/Artin0123/harness-setup/tree/master/agy/agy-metrics
 ```
 
-啟動 `agy` 後會自動於背景啟動 `http://127.0.0.1:47891`（詳細參數與 VS Code 快捷鍵範例見 [`agy/agy-metrics/README.md`](agy/agy-metrics/README.md)）。
+執行 `server.py` 即自動啟動 `agy --hub` 並提供固定入口 `http://127.0.0.1:4789`（支援 `$env:ANTIGRAVITY_CDE = "true"`、`$env:AGY_CLI_DISABLE_AUTO_UPDATE = "true"` 與 `$env:AGY_METRICS_OPEN_BROWSER = "1"`，詳細指令與 VS Code 快捷鍵範例見 [`agy/agy-metrics/README.md`](agy/agy-metrics/README.md)）。
 
 ### 5. agy：其他輔助腳本
 

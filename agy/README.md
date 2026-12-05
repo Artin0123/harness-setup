@@ -60,13 +60,13 @@
 - **VS Code 快捷鍵一鍵啟動範例（開啟區網，僅啟動服務）**：
   ```json
   "args": {
-    "text": "$env:ANTIGRAVITY_CDE = 'true'; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
+    "text": "$env:ANTIGRAVITY_CDE = 'true'; $env:AGY_CLI_DISABLE_AUTO_UPDATE = 'true'; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
   }
   ```
 - **VS Code 快捷鍵一鍵啟動範例（開啟區網 + 自動開啟瀏覽器）**：
   ```json
   "args": {
-    "text": "$env:ANTIGRAVITY_CDE = 'true'; Start-Job { $dl = (Get-Date).AddSeconds(30); while ((Get-Date) -lt $dl) { try { ([Net.Sockets.TcpClient]::new('127.0.0.1', 4789)).Close(); Start-Process http://localhost:4789; break } catch { Start-Sleep -Milliseconds 100 } } } | Out-Null; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
+    "text": "$env:ANTIGRAVITY_CDE = 'true'; $env:AGY_CLI_DISABLE_AUTO_UPDATE = 'true'; $env:AGY_METRICS_OPEN_BROWSER = '1'; python \"$env:USERPROFILE\\.gemini\\config\\plugins\\agy-metrics\\server.py\"\r"
   }
   ```
 
